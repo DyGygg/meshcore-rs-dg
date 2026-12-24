@@ -56,6 +56,16 @@ impl Ui {
         self
     }
 
+    /// Another time for a timed screen, from the next press on; a lit one counts from `now`.
+    pub fn set_screen_timeout(&mut self, ms: u64, now: u64) {
+        if self.lit_ms.is_some_and(|old| old != ms) {
+            self.lit_ms = Some(ms);
+            if self.screen_on(now) {
+                self.lit_until = now + ms;
+            }
+        }
+    }
+
     pub fn enabled(&self) -> bool {
         !self.pages.is_empty()
     }
@@ -222,7 +232,11 @@ mod tests {
         assert!(ui.screen_on(1_000));
         ui.sleep();
         assert!(!ui.screen_on(1_000));
+        ui.set_screen_timeout(5_000, 1_000);
+        assert!(!ui.screen_on(1_000), "a dark one stays dark");
         ui.wake(1_000);
-        assert!(ui.screen_on(1_000));
+        assert!(ui.screen_on(5_999) && !ui.screen_on(6_000));
+        ui.set_screen_timeout(10_000, 2_000);
+        assert!(ui.screen_on(11_999) && !ui.screen_on(12_000));
     }
 }

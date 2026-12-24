@@ -310,6 +310,7 @@ fn gps_cli_on_a_repeater() {
         heard: 8,
         best_snr: 41,
         time: Some(2_000_000_000),
+        ..Default::default()
     };
     m.app.board.gps = Some(fix);
     assert_eq!(cli(&mut m, "gps"), "on, active, fix, 7 sats");
@@ -1030,6 +1031,42 @@ fn telemetry_is_pushed_to_subscribers() {
     assert_eq!(a.m.app.responses.last().unwrap()[4..12], [0; 8]);
     r.app.board.batt_mv = 3_000;
     assert_eq!(pushes(&mut r, &mut a, 2 * MIN), 0);
+}
+
+/// The core in charge of a repeater's receiver: the guard's fence is around the node's position,
+/// and a clock set by hand is believed again.
+#[test]
+fn gps_control_on_a_repeater() {
+    use meshcore::gps::GpsReading;
+    use meshcore::gpsctl::GpsControl;
+    let mut r = repeater(1);
+    r.app.board.has_gps = true;
+    r.app.gps_control = Some(GpsControl::new(1_760_000_000));
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert_eq!(cmd("gps"), "> off, continuous");
+    assert_eq!(cmd("set lat 56.151"), "OK");
+    assert_eq!(cmd("set lon 101.633"), "OK");
+    assert_eq!(cmd("gps ref"), "> 56.151000, 101.633000");
+    assert_eq!(cmd("gps guard on"), "OK");
+    assert_eq!(cmd("gps on"), "OK");
+    assert!(r.app.take_effects().save_prefs);
+    let far = GpsReading { valid: true, lat: 55_000_000, lon: 101_633_000, satellites: 9, hdop10: 9, fix_mode: 3, ..Default::default() };
+    r.app.board.gps = Some(far);
+    for s in 1..10 {
+        assert_eq!(r.app.gps_poll(&mut r.ctx, s * 1000), Some(true));
+    }
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert!(cmd("gps guard").starts_with("> rej fence 128.0km"), "{}", cmd("gps guard"));
+    assert_eq!(cmd("gps setloc"), "no fix");
+    r.app.board.gps = Some(GpsReading { lat: 56_151_500, ..far });
+    for s in 10..20 {
+        r.app.gps_poll(&mut r.ctx, s * 1000);
+    }
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert_eq!(cmd("gps setloc"), "ok");
+    assert_eq!(cmd("get lat"), "> 56.1515");
+    let saved = NodePrefs::deserialize(&r.app.prefs.serialize());
+    assert!(saved.gps.guard && saved.gps_enabled);
 }
 
 /// `advert.loc`, on any board; `gps advert` is the older form of the same setting.

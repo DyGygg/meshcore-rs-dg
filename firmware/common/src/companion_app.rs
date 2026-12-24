@@ -62,6 +62,24 @@ struct Esp {
     station: Option<Stack<'static>>,
     /// The release server's status last handed on.
     fw_seen: u32,
+    #[cfg(feature = "mdns")]
+    build_date: &'static str,
+}
+
+/// What the node says of itself on the Wi-Fi, as upstream.
+#[cfg(feature = "mdns")]
+fn mdns_service(node_name: &str, build_date: &str) -> meshcore::mdns::Service {
+    use alloc::string::ToString;
+    meshcore::mdns::Service {
+        host: meshcore::mdns::host_name(node_name),
+        port: TCP_PORT,
+        txt: alloc::vec![
+            ("node-name", node_name.into()),
+            ("firmware-version", meshcore::FIRMWARE_VERSION.into()),
+            ("protocol-version", meshcore::companion::FIRMWARE_VER_CODE.to_string()),
+            ("build-date", build_date.into()),
+        ],
+    }
 }
 
 impl Platform for Esp {
@@ -135,6 +153,8 @@ impl Platform for Esp {
                 Ok((stack, _)) => {
                     self.station = Some(stack);
                     spawner.spawn(frames::tcp_server_task(stack, TCP_PORT).unwrap());
+                    #[cfg(feature = "mdns")]
+                    spawner.spawn(crate::mdns::task(stack, mdns_service(&prefs.node_name, self.build_date)).unwrap());
                 }
                 Err(e) => warn!("Wi-Fi station: {e}"),
             }
@@ -200,6 +220,8 @@ pub async fn run<R: LoraRadio, B: Board>(spawner: Spawner, hw: Hardware<R>, boar
         bt: Some(bt),
         station: None,
         fw_seen: 0,
+        #[cfg(feature = "mdns")]
+        build_date: cfg.build_date,
     };
     companion::run(spawner, platform, radio, store, entropy, board, cfg).await
 }

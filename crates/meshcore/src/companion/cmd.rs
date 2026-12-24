@@ -1534,6 +1534,33 @@ impl Companion {
         if !self.board.has_gps {
             return "Can't find GPS".into();
         }
+        if let Some(gps) = &mut self.gps_control {
+            let changes = match arg {
+                "setloc" => match gps.position() {
+                    Some((lat, lon, alt)) => {
+                        self.set_gps_position(lat, lon, alt);
+                        Some(("ok".into(), true))
+                    }
+                    None => Some(("no fix".into(), false)),
+                },
+                "guard accept" => Some(match gps.accept_time(ctx.now) {
+                    Ok(t) => {
+                        ctx.set_current_time(t);
+                        self.timesync.note_set(ctx, crate::timesync::Clock::Trusted, Some(crate::timesync::Source::Gps));
+                        ("OK - clock set from GPS".into(), false)
+                    }
+                    Err(e) => (e.into(), false),
+                }),
+                _ => gps.command(arg, &mut self.prefs.gps, &mut self.prefs.gps_enabled, (0, 0), ctx.now),
+            };
+            if let Some((reply, changed)) = changes {
+                self.effects.save_prefs |= changed;
+                return reply;
+            }
+            if arg != "diag" {
+                return "error".into();
+            }
+        }
         match arg {
             "on" | "off" => {
                 self.prefs.gps_enabled = arg == "on";
@@ -1653,6 +1680,20 @@ impl Companion {
             format!("> {}", if p.flood_guard { "on" } else { "off" })
         } else if cmd == "get name" {
             format!("> {}", p.node_name)
+        } else if cmd == "set ble.name" {
+            p.ble_name.clear();
+            self.effects.save_prefs = true;
+            format!("> BLE name reset to {} (reboot to apply)", p.ble_name())
+        } else if let Some(name) = cmd.strip_prefix("set ble.name ") {
+            if is_valid_name(name) {
+                p.ble_name = crate::util::truncate_str(name, crate::prefs::NAME_MAX);
+                self.effects.save_prefs = true;
+                format!("> BLE name is now {} (reboot to apply)", p.ble_name)
+            } else {
+                "Error, bad chars".into()
+            }
+        } else if cmd == "get ble.name" {
+            format!("> {}", p.ble_name())
         } else if let Some(v) = cmd.strip_prefix("set pin ") {
             // as CMD_SET_DEVICE_PIN: 0 (the default, or a random one on a screen) or six digits
             let pin = atoi(v);
@@ -1689,6 +1730,23 @@ impl Companion {
             p.ui_show_clock = atoi(v.trim()) != 0;
             self.effects.save_prefs = true;
             format!("> now {}", p.ui_show_clock as u8)
+        } else if cmd == "get ui.auto_off_delay" {
+            format!("> {} seconds", p.ui_auto_off_secs)
+        } else if let Some(v) = cmd.strip_prefix("set ui.auto_off_delay ") {
+            match v.trim().parse() {
+                Ok(secs) => {
+                    p.ui_auto_off_secs = secs;
+                    self.effects.save_prefs = true;
+                    format!("> now {secs} seconds")
+                }
+                Err(_) => "Error: 0 (always on) to 65535 seconds".into(),
+            }
+        } else if cmd == "get ui.gps_action" {
+            format!("> {}", if p.ui_gps_once { "once" } else { "toggle" })
+        } else if let Some(v) = cmd.strip_prefix("set ui.gps_action ") {
+            p.ui_gps_once = matches!(v.trim(), "once" | "trigger" | "1"); // anything else: toggle
+            self.effects.save_prefs = true;
+            format!("> now {}", if p.ui_gps_once { "once" } else { "toggle" })
         } else if cmd == "get screen" {
             match self.board.has_screen {
                 true => format!("> {}", ScreenMode::from_code(p.screen_mode).name()),

@@ -193,7 +193,7 @@ fn device_query_and_app_start() {
     assert_eq!(&d[..4], &[RESP_CODE_DEVICE_INFO, FIRMWARE_VER_CODE, 175, 40]);
     assert_eq!(d.len(), 1 + 3 + 4 + 12 + 40 + 20 + 2);
     assert_eq!(&d[20..24], b"Test");
-    assert!(d[60..80].starts_with(b"v1.18"));
+    assert!(d[60..80].starts_with(b"v1.19"));
     assert_eq!(&d[80..], &[0, 0]); // repeat off, path hash mode 0
 
     let mut start = vec![CMD_APP_START, 3, 0, 0, 0, 0, 0, 0];
@@ -1238,6 +1238,69 @@ fn gps_setting_position_and_telemetry() {
 
 /// The `gps …` text CLI (upstream `CommonCLI`), gated on a receiver; `gps advert` is a bare
 /// preference and answers without one.
+/// `ble.name`: whole, in place of `MeshCore-` and the node's name.
+#[test]
+fn ble_name() {
+    let mut a = companion(1, "Alice");
+    let cli = |m: &mut Mesh<Companion>, s: &str| m.app.handle_command(&mut m.ctx, false, s);
+    assert_eq!(cli(&mut a, "get ble.name"), "> MeshCore-Alice");
+    assert_eq!(cli(&mut a, "set ble.name Мой узел"), "> BLE name is now Мой узел (reboot to apply)");
+    assert!(a.app.take_effects().save_prefs);
+    assert_eq!(cli(&mut a, "set ble.name a:b"), "Error, bad chars");
+    assert_eq!(CompanionPrefs::deserialize(&a.app.prefs.serialize(), 22).ble_name(), "Мой узел");
+    assert_eq!(cli(&mut a, "set ble.name"), "> BLE name reset to MeshCore-Alice (reboot to apply)");
+    assert_eq!(cli(&mut a, "get ble.name"), "> MeshCore-Alice");
+}
+
+/// The interface's settings of upstream 1.19 that this one has a use for.
+#[test]
+fn interface_settings() {
+    let mut a = companion(1, "Alice");
+    let cli = |m: &mut Mesh<Companion>, s: &str| m.app.handle_command(&mut m.ctx, false, s);
+    assert_eq!(cli(&mut a, "get ui.auto_off_delay"), "> 60 seconds");
+    assert_eq!(cli(&mut a, "set ui.auto_off_delay 15"), "> now 15 seconds");
+    assert_eq!(a.app.prefs.screen_on_ms(), 15_000);
+    assert_eq!(cli(&mut a, "set ui.auto_off_delay x"), "Error: 0 (always on) to 65535 seconds");
+    assert_eq!(cli(&mut a, "get ui.gps_action"), "> toggle");
+    assert_eq!(cli(&mut a, "set ui.gps_action once"), "> now once");
+    let saved = CompanionPrefs::deserialize(&a.app.prefs.serialize(), 22);
+    assert_eq!((saved.ui_auto_off_secs, saved.ui_gps_once), (15, true));
+}
+
+/// With the core in charge of the receiver its fixes move the node, and set its clock.
+#[test]
+fn gps_control_on_a_companion() {
+    use meshcore::gps::GpsReading;
+    use meshcore::gpsctl::GpsControl;
+    let mut a = companion(1, "Alice");
+    let cli = |m: &mut Mesh<Companion>, s: &str| m.app.handle_command(&mut m.ctx, false, s);
+    a.app.board.has_gps = true;
+    assert_eq!(a.app.gps_poll(&mut a.ctx, 0), None, "the board's own affair");
+    a.app.gps_control = Some(GpsControl::new(0));
+    assert_eq!(a.app.gps_poll(&mut a.ctx, 0), Some(false));
+    assert_eq!(cli(&mut a, "gps setloc"), "no fix");
+    assert_eq!(cli(&mut a, "gps period 15m"), "OK");
+    assert!(a.app.prefs.gps_enabled && a.app.take_effects().save_prefs);
+    assert_eq!(cli(&mut a, "gps"), "> on, active, no fix, periodic (900s)");
+    a.app.board.gps = Some(GpsReading {
+        valid: true,
+        lat: 55_021_000,
+        lon: 73_409_000,
+        satellites: 9,
+        time: Some(1_900_000_000),
+        ..Default::default()
+    });
+    let power: Vec<_> = (1..=5).map(|s| a.app.gps_poll(&mut a.ctx, s * 1000).unwrap()).collect();
+    assert_eq!(power, [true, true, true, false, false]);
+    assert_eq!(a.ctx.current_time(), 1_900_000_000);
+    assert_eq!((a.app.prefs.node_lat, a.app.prefs.node_lon), (55.021, 73.409));
+    assert_eq!(cli(&mut a, "gps bogus"), "error");
+    assert_eq!(cli(&mut a, "gps guard accept"), "Error, no time alert");
+    assert_eq!(cli(&mut a, "gps advert"), "> none");
+    assert_eq!(cli(&mut a, "gps diag"), "req:1 fix:1 sats:9 inview:0 heard:0 snr:0");
+    assert_eq!(CompanionPrefs::deserialize(&a.app.prefs.serialize(), 22).gps.period_secs, 900);
+}
+
 #[test]
 fn gps_cli_on_a_companion() {
     use meshcore::gps::GpsReading;
@@ -1279,6 +1342,7 @@ fn gps_cli_on_a_companion() {
         heard: 9,
         best_snr: 38,
         time: Some(2_000_000_000),
+        ..Default::default()
     };
     a.app.board.gps = Some(fix);
     assert_eq!(cli(&mut a, "gps"), "on, active, fix, 8 sats");

@@ -21,6 +21,8 @@ pub mod fwstream;
 pub mod companion_app;
 pub mod frames;
 pub mod mcu_temp;
+#[cfg(feature = "mdns")]
+pub mod mdns;
 pub mod net;
 pub mod ota;
 pub mod power;

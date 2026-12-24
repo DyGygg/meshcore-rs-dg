@@ -189,6 +189,8 @@ fn to_reading(fix: Fix, trusted: bool) -> GpsReading {
         in_view: fix.in_view,
         heard: fix.heard,
         best_snr: fix.best_snr,
+        hdop10: fix.hdop10,
+        fix_mode: fix.fix_mode,
         time: None,
     }
 }

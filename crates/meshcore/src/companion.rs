@@ -770,6 +770,8 @@ pub struct Companion {
     /// An imported advert, processed as if received (`_pendingLoopback`).
     loopback: Option<Box<Packet>>,
     guard: Option<Box<CompanionGuard>>,
+    /// Runs the GPS on boards that leave its schedule to the core; set it before the main loop.
+    pub gps_control: Option<crate::gpsctl::GpsControl>,
 }
 
 fn read_u32(b: &[u8], at: usize) -> u32 {
@@ -830,6 +832,7 @@ impl Companion {
             dirty_contacts_expiry: 0,
             loopback: None,
             guard: None,
+            gps_control: None,
         };
         c.reset_contacts();
         c.channels[0] = Channel::new("Public", &PUBLIC_GROUP_PSK); // pre-configured
@@ -1363,6 +1366,27 @@ impl Companion {
     pub fn adc_multiplier(&self) -> Option<f32> {
         let own = self.board.adc_multiplier?;
         Some(if self.prefs.adc_multiplier > 0.0 { self.prefs.adc_multiplier } else { own })
+    }
+
+    /// On every pass of the main loop, with `board.gps` up to date: whether the receiver is to run.
+    /// Its positions become the node's. `None` on boards that see to it themselves.
+    pub fn gps_poll(&mut self, ctx: &mut MeshCtx, now: u64) -> Option<bool> {
+        let step = self.gps_control.as_mut()?.poll(crate::gpsctl::GpsInput {
+            prefs: &self.prefs.gps,
+            enabled: self.prefs.gps_enabled,
+            home: (0, 0), // a companion moves: no fence, as upstream
+            now,
+            clock: ctx.current_time(),
+            reading: self.board.gps,
+        });
+        if let Some(r) = step.fix {
+            self.set_gps_position(r.lat, r.lon, r.alt_mm);
+        }
+        if let Some(t) = step.time {
+            ctx.set_current_time(t);
+            self.timesync.note_set(ctx, timesync::Clock::Trusted, Some(timesync::Source::Gps));
+        }
+        Some(step.power)
     }
 
     /// The GPS is on: its positions are the node's.

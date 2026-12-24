@@ -24,6 +24,7 @@ use meshcore::companion::{BlobStore, Board as BoardInfo, Companion, CompanionPre
 use meshcore::fwshare::FwStore;
 use meshcore::fwstate::FwState;
 use meshcore::crypto;
+use meshcore::gpsctl::GpsControl;
 use meshcore::identity::LocalIdentity;
 use meshcore::mesh::{Mesh, MeshCtx};
 use meshcore::ota::FirmwareTarget;
@@ -52,10 +53,13 @@ fn gps_reading(f: gps::Fix) -> meshcore::gps::GpsReading {
         in_view: f.in_view,
         heard: f.heard,
         best_snr: f.best_snr,
+        hdop10: f.hdop10,
+        fix_mode: f.fix_mode,
         time: f.time,
     }
 }
 
+/// While a phone asks for the pairing PIN.
 const SCREEN_ON_MS: u64 = 60_000;
 const TRIAL_HEALTHY_MS: u64 = 120_000;
 const CLOCK_SAVE_INTERVAL_MS: u64 = 30 * 60 * 1000;
@@ -194,6 +198,11 @@ pub trait Board {
     fn has_gps(&self) -> bool {
         false
     }
+    /// Its schedule is the core's (`gps period`, `gps once`, the guard): [`Self::set_gps`] then
+    /// comes from there.
+    fn gps_control(&self) -> bool {
+        false
+    }
     /// The GPS on or off: the board powers it, sets it up and reads it.
     fn set_gps(&mut self, _on: bool) {}
     /// A speaker the firmware marks events with (`set buzzer`): a new message, a finished action.
@@ -217,7 +226,7 @@ pub enum Notify {
 
 /// What a platform needs to bring BLE up.
 pub struct BleSetup {
-    /// Advertised name: `MeshCore-<node name>`.
+    /// Advertised name: `MeshCore-<node name>`, or the one set with `set ble.name`.
     pub name: String,
     /// Serialized bonds from the store.
     pub bonds: Vec<u8>,
@@ -424,7 +433,7 @@ fn build_view(
         }
         Page::Bluetooth => Body::Bluetooth {
             state: ble,
-            name: alloc::format!("MeshCore-{}", app.prefs.node_name),
+            name: app.prefs.ble_name(),
             pin: fixed_pin,
         },
         Page::Gps => {
@@ -613,13 +622,15 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
     if board.has_buzzer() && !mesh.app.prefs.buzzer_quiet {
         board.notify(Notify::Boot);
     }
-    if board.has_gps() {
+    if board.has_gps() && board.gps_control() {
+        mesh.app.gps_control = Some(GpsControl::new(cfg.build_epoch)); // the loop switches it
+    } else if board.has_gps() {
         board.set_gps(mesh.app.prefs.gps_enabled);
     }
 
     // ---- the app links
     let ble = BleSetup {
-        name: alloc::format!("MeshCore-{}", mesh.app.prefs.node_name),
+        name: mesh.app.prefs.ble_name(),
         bonds: comp_load(&store, CompBlob::Bonds).unwrap_or_default(),
         // the PIN set by the app; else a random one on the screen, or upstream's default
         pin: match mesh.app.prefs.ble_pin {
@@ -667,7 +678,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
     // a long press on the home page turns the board off, as on the repeater
     let mut ui = Ui::new(board.ui_pages()).with_home_action(Action::PowerOff);
     if !board.always_on() {
-        ui = ui.with_screen_timeout(SCREEN_ON_MS, now_ms());
+        ui = ui.with_screen_timeout(mesh.app.prefs.screen_on_ms(), now_ms());
         if screen_mode != ScreenMode::Auto {
             ui.sleep();
         }
@@ -679,6 +690,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
     let mut next_gps = 0u64;
     let mut next_gps_position = 0u64;
     let mut next_gps_time = 0u64;
+    let mut gps_on = false;
     let mut gps_fix_secs = 0u32;
     let mut messages_seen = 0u32;
     let mut messages_lit = 0u32;
@@ -835,16 +847,18 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
                     ScreenMode::Manual => {}
                 }
             }
+            let screen_on_ms = mesh.app.prefs.screen_on_ms();
+            ui.set_screen_timeout(screen_on_ms, now);
             ui.tick(now);
             let down = board.button_down();
             if screen_mode != ScreenMode::Off {
                 if down && !button.is_down() {
                     ui.button_down(now);
-                    manual_until = now + SCREEN_ON_MS;
+                    manual_until = now + screen_on_ms;
                     next_screen = 0;
                 }
                 if let Some(intent) = button.poll(down, now) {
-                    manual_until = now + SCREEN_ON_MS;
+                    manual_until = now + screen_on_ms;
                     next_screen = 0;
                     match ui.press(intent, now) {
                         Some(Action::Advert) => {
@@ -855,6 +869,11 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
                             let on = !BLE_ENABLED.load(Ordering::Relaxed);
                             BLE_ENABLED.store(on, Ordering::Relaxed);
                             ui.alert(if on { Alert::BleOn } else { Alert::BleOff }, now);
+                        }
+                        Some(Action::ToggleGps) if mesh.app.prefs.ui_gps_once && mesh.app.gps_control.is_some() => {
+                            mesh.app.handle_command(&mut mesh.ctx, false, "gps once");
+                            next_gps = 0;
+                            ui.alert(Alert::GpsOn, now);
                         }
                         Some(Action::ToggleGps) => {
                             let on = !mesh.app.prefs.gps_enabled;
@@ -958,7 +977,21 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
 
         // GPS: the node's position, and now and then the clock, once the fix has held for a few
         // seconds (upstream `EnvironmentSensorManager`, `MicroNMEALocationProvider`)
-        if mesh.app.gps_active() && now >= next_gps {
+        if mesh.app.gps_control.is_some() {
+            if now >= next_gps {
+                next_gps = now + 1000;
+                mesh.app.board.gps = gps::latest().map(gps_reading);
+                if let Some(on) = mesh.app.gps_poll(&mut mesh.ctx, now)
+                    && on != gps_on
+                {
+                    gps_on = on;
+                    board.set_gps(on);
+                    if !on {
+                        gps::clear();
+                    }
+                }
+            }
+        } else if mesh.app.gps_active() && now >= next_gps {
             next_gps = now + 1000;
             // the `gps` CLI reads the latest reading (fix or not) back off the board
             mesh.app.board.gps = gps::latest().map(gps_reading);
@@ -1024,7 +1057,9 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
         if let Some(on) = fx.fem_lna {
             board.set_lna(on);
         }
-        if fx.gps {
+        if fx.gps && mesh.app.gps_control.is_some() {
+            next_gps = 0;
+        } else if fx.gps {
             board.set_gps(mesh.app.gps_active());
             gps::clear();
             mesh.app.board.gps = None;

@@ -28,11 +28,12 @@ use log::{info, warn};
 use meshcore::battery::{CutoffAction, CutoffMonitor};
 use meshcore::crypto;
 use meshcore::gps::GpsReading;
+use meshcore::gpsctl::GpsControl;
 use meshcore::identity::LocalIdentity;
 use meshcore::mesh::{Mesh, MeshCtx};
 use meshcore::prefs::{NAME_MAX, NodePrefs, ScreenMode};
 use meshcore::repeater::{BLE_OTA_WINDOW_MINS, BoardInfo, Repeater};
-use meshcore::timesync::{Clock, Source};
+use meshcore::timesync::Clock;
 use meshcore::util::{Shortest, to_hex};
 use meshcore::{PRV_KEY_SIZE, PUB_KEY_SIZE, uplink};
 use meshcore_fw_core::repeater_sleep::Deadlines as LightSleepDeadlines;
@@ -80,10 +81,6 @@ const OTA_IDLE_MS: u64 = 300_000;
 const TRIAL_HEALTHY_MS: u64 = 120_000;
 /// Wear-friendly: two sectors alternate, ~24 erases per sector per day.
 const CLOCK_SAVE_INTERVAL_MS: u64 = 30 * 60 * 1000;
-/// The clock follows the GPS this often while it has a fix (upstream `TIME_SYNC_INTERVAL`).
-const GPS_TIME_SYNC_MS: u64 = 30 * 60 * 1000;
-/// A fix that has held this long is trusted for the time (upstream waits out three checks).
-const GPS_FIX_SETTLE_MS: u64 = 3000;
 
 /// The screen's pages; the update page only with two firmware slots.
 const PAGES: &[Page] = &[
@@ -811,8 +808,11 @@ where
     let uplink_pub = net::UPLINK.publisher().unwrap();
     let mut next_status = 0u64;
 
-    // ---- GPS at boot
-    board.set_gps(mesh.app.prefs.gps_enabled);
+    // ---- GPS at boot (its schedule, if it has a receiver, is the core's: see the loop)
+    if board.has_gps() {
+        mesh.app.gps_control = Some(GpsControl::new(cfg.build_epoch));
+    }
+    let mut gps_on = false;
 
     // ---- the on-device interface (pages on a screen, turned with the button)
     let has_screen = board.has_screen();
@@ -849,7 +849,6 @@ where
     let mut next_agc_reset = 0u64;
     let mut next_clock_save = now_ms() + CLOCK_SAVE_INTERVAL_MS;
     let mut last_clock = mesh.ctx.current_time();
-    let (mut gps_fix_since, mut next_gps_time) = (None::<u64>, 0u64);
     let mut reboot_at: Option<u64> = None;
     let mut power_off_at: Option<u64> = None;
     let mut cutoff = CutoffMonitor::default();
@@ -938,9 +937,6 @@ where
             && mesh.ctx.outbound_len() == 0
             && room.as_ref().is_none_or(|r| r.ctx.outbound_len() == 0)
         {
-            let gps_sync = gps_fix_since
-                .filter(|_| board.gps_latest().is_some_and(|g| g.valid && g.time.is_some()))
-                .map(|since| (since + GPS_FIX_SETTLE_MS).max(next_gps_time));
             let deadlines = LightSleepDeadlines {
                 mesh: mesh.next_deadline(),
                 room: room.as_ref().and_then(|r| r.next_deadline()),
@@ -949,7 +945,7 @@ where
                 sensors: next_sensors,
                 clock_save: next_clock_save,
                 agc_reset: (mesh.app.prefs.agc_reset_interval > 0).then_some(next_agc_reset),
-                gps_sync,
+                gps_sync: mesh.app.gps_deadline(now),
                 trial_confirm: in_trial.then_some(confirm_at),
             };
             if let Some(span) = deadlines.sleep_span(now, MAX_SLEEP_MS)
@@ -1090,24 +1086,12 @@ where
         if let Some(r) = room.as_mut() {
             r.app.board.gps = gps_reading;
         }
-        // the clock from the GPS, either way, once a fix has held for a moment, and again every
-        // half hour (upstream `MicroNMEALocationProvider::loop`)
-        match gps_reading.filter(|g| g.valid) {
-            Some(g) => {
-                let since = *gps_fix_since.get_or_insert(now);
-                if now >= since + GPS_FIX_SETTLE_MS
-                    && now >= next_gps_time
-                    && let Some(t) = g.time
-                {
-                    next_gps_time = now + GPS_TIME_SYNC_MS;
-                    if t.abs_diff(mesh.ctx.current_time()) > 2 {
-                        info!("GPS: clock set to {t}");
-                        mesh.ctx.set_current_time(t);
-                    }
-                    mesh.app.timesync.note_set(&mesh.ctx, Clock::Trusted, Some(Source::Gps));
-                }
-            }
-            None => gps_fix_since = None,
+        // on, off or asleep between two fixes; the clock is set from it now and then
+        if let Some(on) = mesh.app.gps_poll(&mut mesh.ctx, now)
+            && on != gps_on
+        {
+            gps_on = on;
+            board.set_gps(on);
         }
 
         // periodic receiver reset against a stuck AGC (`agc.reset.interval`, off by default)
@@ -1367,9 +1351,6 @@ where
         }
         if let Some(on) = fx.fem_lna {
             board.fem_set_lna(on);
-        }
-        if fx.gps {
-            board.set_gps(mesh.app.prefs.gps_enabled);
         }
         if let Some((code, key)) = fx.start_ota {
             if let (Some(stack), Some(s), Some(sl)) = (station, &store, slots) {

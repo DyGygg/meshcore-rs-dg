@@ -17,6 +17,7 @@ use core::cell::Cell;
 #[cfg(feature = "net")]
 use crate::bridge::Bridge;
 use crate::advert::{ADV_TYPE_REPEATER, ADV_TYPE_ROOM, AdvertData, is_valid_name};
+use crate::gpsctl::{GpsControl, GpsInput};
 use crate::companion::{CMD_DEVICE_QUERY, RESP_CODE_DEVICE_INFO};
 use crate::crypto::{self, Secret};
 #[cfg(feature = "net")]
@@ -448,6 +449,8 @@ pub struct Repeater {
     /// An admin's last timestamp moved since the ACL was last saved.
     stamps_dirty: bool,
     reply_echo: ReplyEchoGuard,
+    /// Runs the GPS on boards that leave its schedule to the core; set it before the main loop.
+    pub gps_control: Option<GpsControl>,
     /// When the subscribers' telemetry is compared next; 0 = nobody is subscribed.
     next_telemetry_push: u64,
     /// Optional overflow dedup table and stale-flood TTL state (`seen.size` > 160, `flood.ttl` > 0).
@@ -602,6 +605,7 @@ impl Repeater {
             bad_logins: RateLimiter::new(BAD_LOGINS_MAX, BAD_LOGINS_SECS),
             stamps_dirty: false,
             reply_echo: ReplyEchoGuard::default(),
+            gps_control: None,
             next_telemetry_push: 0,
             guard: None,
         }
@@ -2082,7 +2086,7 @@ impl Repeater {
             let curr = ctx.current_time();
             return if ts > curr {
                 ctx.set_current_time(ts + 1);
-                self.timesync.note_set(ctx, timesync::Clock::Approx, None);
+                self.clock_set_by_hand(ctx);
                 format!("OK - clock set: {}", fmt_time(ctx.current_time()))
             } else {
                 "ERR: clock cannot go backwards".into()
@@ -2135,7 +2139,7 @@ impl Repeater {
             // the local console may also correct a clock that ran ahead
             return if secs > ctx.current_time() || (serial && secs > DEFAULT_EPOCH) {
                 ctx.set_current_time(secs);
-                self.timesync.note_set(ctx, timesync::Clock::Approx, None);
+                self.clock_set_by_hand(ctx);
                 format!("OK - clock set: {}", fmt_time(ctx.current_time()))
             } else {
                 "(ERR: clock cannot go backwards)".into()
@@ -2348,10 +2352,50 @@ impl Repeater {
         "Unknown command".into()
     }
 
+    fn clock_set_by_hand(&mut self, ctx: &MeshCtx) {
+        self.timesync.note_set(ctx, timesync::Clock::Approx, None);
+        if let Some(gps) = &mut self.gps_control {
+            gps.clock_set();
+        }
+    }
+
+    /// The node's own position in millionths of a degree; (0, 0) = not set.
+    fn home_position(&self) -> (i32, i32) {
+        let e6 = |v| crate::util::f64_mul_10n_i32(v, 6);
+        (e6(self.prefs.node_lat), e6(self.prefs.node_lon))
+    }
+
+    /// On every pass of the main loop, with `board.gps` up to date: whether the receiver is to run.
+    /// `None` on boards that see to it themselves.
+    pub fn gps_poll(&mut self, ctx: &mut MeshCtx, now: u64) -> Option<bool> {
+        let home = self.home_position();
+        let step = self.gps_control.as_mut()?.poll(GpsInput {
+            prefs: &self.prefs.gps,
+            enabled: self.prefs.gps_enabled,
+            home,
+            now,
+            clock: ctx.current_time(),
+            reading: self.board.gps,
+        });
+        if let Some(t) = step.time {
+            if t.abs_diff(ctx.current_time()) > 2 {
+                ctx.set_current_time(t);
+            }
+            self.timesync.note_set(ctx, timesync::Clock::Trusted, Some(timesync::Source::Gps));
+        }
+        Some(step.power)
+    }
+
+    /// When the GPS needs the board awake next (see [`GpsControl::deadline`]).
+    pub fn gps_deadline(&self, now: u64) -> Option<u64> {
+        self.gps_control.as_ref()?.deadline(&self.prefs.gps, self.prefs.gps_enabled, now)
+    }
+
     /// `gps …` CLI (upstream `CommonCLI`, `#if ENV_INCLUDE_GPS`). `gps advert` is a bare preference
     /// and answers without a receiver; the rest need one (`board.has_gps`). `setloc` acts once on
     /// the latest fix (a repeater is a fixed node); the firmware already sets the clock from the
-    /// GPS now and then, and `sync` forces the latest fix's time in.
+    /// GPS now and then, and `sync` forces the latest fix's time in. With [`Self::gps_control`]
+    /// the commands are those of upstream 1.19.
     fn gps_command(&mut self, ctx: &mut MeshCtx, arg: &str) -> String {
         if let Some(rest) = arg.strip_prefix("advert") {
             let rest = rest.trim();
@@ -2373,6 +2417,29 @@ impl Repeater {
         }
         if !self.board.has_gps {
             return "Can't find GPS".into();
+        }
+        let home = self.home_position();
+        if let Some(gps) = self.gps_control.as_mut().filter(|_| !matches!(arg, "setloc" | "diag")) {
+            if arg == "guard accept" {
+                return match gps.accept_time(ctx.now) {
+                    Ok(t) => {
+                        ctx.set_current_time(t);
+                        self.timesync.note_set(ctx, timesync::Clock::Trusted, Some(timesync::Source::Gps));
+                        "OK - clock set from GPS".into()
+                    }
+                    Err(e) => e.into(),
+                };
+            }
+            let p = &mut self.prefs;
+            return match gps.command(arg, &mut p.gps, &mut p.gps_enabled, home, ctx.now) {
+                Some((reply, changed)) => {
+                    if changed {
+                        self.save_prefs();
+                    }
+                    reply
+                }
+                None => "error".into(),
+            };
         }
         if self.board.gps_periodic {
             if self.room.is_some() {
@@ -2419,7 +2486,9 @@ impl Repeater {
                 None => "no fix".into(),
             },
             "setloc" => {
-                let position = if self.board.gps_periodic {
+                let position = if let Some(gps) = &self.gps_control {
+                    gps.position().map(|(lat, lon, _)| (lat, lon))
+                } else if self.board.gps_periodic {
                     self.board.gps_confirmed_position
                 } else {
                     self.board.gps.filter(|g| g.valid).map(|g| (g.lat, g.lon))

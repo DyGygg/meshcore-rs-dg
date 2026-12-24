@@ -20,10 +20,13 @@ pub mod crypto;
 pub mod fwshare;
 pub mod fwstate;
 pub mod gps;
+pub mod gpsctl;
 pub mod identity;
 mod inflate;
 pub mod lpp;
 pub mod mcrs;
+#[cfg(feature = "net")]
+pub mod mdns;
 pub mod mesh;
 pub mod ota;
 pub mod packet;
@@ -65,4 +68,4 @@ pub const MAX_TRANS_UNIT: usize = 255;
 
 /// Firmware version reported to admin clients (mirrors the upstream release we track; `-dg` = this
 /// fork). At most 20 bytes: the device info's field.
-pub const FIRMWARE_VERSION: &str = "v1.18.0-rs-dg";
+pub const FIRMWARE_VERSION: &str = "v1.19.0-rs-dg";

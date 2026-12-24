@@ -46,6 +46,8 @@ esp32c6 = ["esp-hal/esp32c6", "esp-radio/esp32c6", "esp-storage/esp32c6", "esp-p
 # BLE over trouble-host (src/ble_trouble.rs) in place of meshcore-ble (src/ble.rs): 125 KB more
 # on the Heltec V4, to compare the two on a phone that does not get on with the new host
 ble-trouble = ["dep:trouble-host"]
+# the companion findable on the Wi-Fi by name (src/mdns.rs)
+mdns = ["embassy-net/multicast"]
 
 [patch.crates-io]
 # fixed BLE passkey support, see ../vendor/README.md (standalone builds of this crate, e.g. clippy)

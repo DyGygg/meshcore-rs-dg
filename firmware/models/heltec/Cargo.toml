@@ -44,7 +44,7 @@ esp-println = { version = "0.18.0", features = ["esp32s3", "log-04"] }
 critical-section = "1.2.0"
 static_cell      = "2.1.1"
 meshcore = { path = "../../../crates/meshcore" }
-meshcore-fw = { version = "0.1.0", path = "../../common", features = ["esp32s3"] }
+meshcore-fw = { version = "0.1.0", path = "../../common", features = ["esp32s3", "mdns"] }
 meshcore-fw-core = { version = "0.1.0", path = "../../fw-core" }
 meshcore-ui = { version = "0.1.0", path = "../../ui" }
 heltec-shared = { path = "shared" }

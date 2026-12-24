@@ -33,6 +33,10 @@ pub struct Fix {
     pub heard: u8,
     /// The strongest of those signals, in dB-Hz (0: none heard).
     pub best_snr: u8,
+    /// Horizontal dilution of precision, in tenths; 0 = unknown.
+    pub hdop10: u8,
+    /// 2 = without altitude, 3 = with (GSA); 0 = unknown.
+    pub fix_mode: u8,
     /// UTC in seconds since 1970. The parser supplies it only from a complete valid RMC;
     /// [`latest`] keeps that coherent UTC available until the RMC's own freshness deadline.
     pub time: Option<u32>,
@@ -99,7 +103,19 @@ impl Nmea {
         Self {
             line: [0; LINE_MAX],
             len: 0,
-            fix: Fix { valid: false, lat: 0, lon: 0, alt_mm: 0, satellites: 0, in_view: 0, heard: 0, best_snr: 0, time: None },
+            fix: Fix {
+                valid: false,
+                lat: 0,
+                lon: 0,
+                alt_mm: 0,
+                satellites: 0,
+                in_view: 0,
+                heard: 0,
+                best_snr: 0,
+                hdop10: 0,
+                fix_mode: 0,
+                time: None,
+            },
             last_rmc: None,
             sky: [Sky { talker: [0; 2], in_view: 0, heard: 0, best_snr: 0, heard_now: 0, best_now: 0 }; 6],
         }
@@ -153,6 +169,11 @@ impl Nmea {
         for (slot, field) in f.iter_mut().zip(fields) {
             *slot = field;
         }
+        // mode, 1/2/3 (no fix, 2D, 3D), ...: goes out with the next position
+        if kind == b"GSA" {
+            self.fix.fix_mode = number(f[1], 0).filter(|m| (2..=3).contains(m)).unwrap_or(0) as u8;
+            return false;
+        }
         self.last_rmc = match kind {
             // time, lat, N/S, lon, E/W, quality, satellites, HDOP, altitude, M, ...
             b"GGA" => {
@@ -161,6 +182,7 @@ impl Nmea {
                 if let Some(n) = number(f[6], 0) {
                     self.fix.satellites = n.clamp(0, 255) as u8;
                 }
+                self.fix.hdop10 = number(f[7], 1).map_or(0, |h| h.clamp(0, 255) as u8);
                 if let Some(mm) = number(f[8], 3) {
                     self.fix.alt_mm = mm.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                 }
@@ -452,6 +474,11 @@ mod tests {
         let gga = "$GNGGA,123519.00,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*7C\r\n";
         let fix = feed(&mut n, gga).unwrap();
         assert_eq!((fix.satellites, fix.alt_mm), (8, 120_500));
+        assert_eq!((fix.hdop10, fix.fix_mode), (9, 0));
+        assert_eq!(feed(&mut n, &with_checksum("$GNGSA,A,3,01,02,,,,,,,,,,,1.5,0.9,1.2*00")), None, "no reading by itself");
+        assert_eq!(feed(&mut n, gga).unwrap().fix_mode, 3);
+        feed(&mut n, &with_checksum("$GNGSA,A,1,,,,,,,,,,,,,,,*00"));
+        assert_eq!(feed(&mut n, gga).unwrap().fix_mode, 0);
 
         let south_west = "$GNRMC,000001.00,A,3330.0000,S,05830.0000,W,0.0,,010125,,,A*6A\r\n";
         let fix = feed(&mut n, south_west).unwrap();

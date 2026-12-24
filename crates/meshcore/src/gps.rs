@@ -21,6 +21,10 @@ pub struct GpsReading {
     pub heard: u8,
     /// The strongest of those signals, in dB-Hz (0: none heard).
     pub best_snr: u8,
+    /// Horizontal dilution of precision, in tenths; 0 = unknown.
+    pub hdop10: u8,
+    /// 2 = without altitude, 3 = with; 0 = unknown.
+    pub fix_mode: u8,
     /// UTC in seconds since 1970, once a sentence has carried the date.
     pub time: Option<u32>,
 }

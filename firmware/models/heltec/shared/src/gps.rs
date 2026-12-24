@@ -82,6 +82,8 @@ pub fn latest() -> Option<meshcore::gps::GpsReading> {
         in_view: f.in_view,
         heard: f.heard,
         best_snr: f.best_snr,
+        hdop10: f.hdop10,
+        fix_mode: f.fix_mode,
         time: f.time,
     })
 }

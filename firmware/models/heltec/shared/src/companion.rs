@@ -139,6 +139,10 @@ impl<V: Variant> Board for Heltec<'_, V> {
         true
     }
 
+    fn gps_control(&self) -> bool {
+        true
+    }
+
     fn set_gps(&mut self, on: bool) {
         gps::GPS_ON.signal(on);
     }

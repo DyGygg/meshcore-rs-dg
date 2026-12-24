@@ -43,6 +43,8 @@ pub struct CompanionPrefs {
     pub direct_tx_delay_factor: f32,
     /// BLE pairing PIN; 0 = the firmware picks one.
     pub ble_pin: u32,
+    /// The name over BLE, whole (`set ble.name`); empty = `MeshCore-` and the node's.
+    pub ble_name: String,
     pub advert_loc_policy: u8,
     pub autoadd_config: u8,
     /// 0 = no limit, 1 = direct (0 hops), N = up to N-1 hops.
@@ -70,6 +72,10 @@ pub struct CompanionPrefs {
     /// The clock on the screen's home page (`set ui.show_clock 1`, as upstream); off by default,
     /// so an e-paper home page never ticks.
     pub ui_show_clock: bool,
+    /// Seconds until the screen goes dark (`set ui.auto_off_delay`); 0 = never.
+    pub ui_auto_off_secs: u16,
+    /// The GPS page's long press asks for one fix (`set ui.gps_action once`), not for on or off.
+    pub ui_gps_once: bool,
     /// Wi-Fi station for the TCP companion interface.
     #[cfg(feature = "net")]
     pub wifi_ssid: String,
@@ -86,6 +92,8 @@ pub struct CompanionPrefs {
     pub adc_multiplier: f32,
     /// The low-battery cutoff (`batt.cutoff`, `batt.resume`, `batt.sleep`); off by default.
     pub batt: crate::battery::CutoffPrefs,
+    /// When the GPS runs and what of it is believed (`gps period` and the like).
+    pub gps: crate::gpsctl::GpsPrefs,
     /// Round-trip manual paths (`set rtpath on`): a path the app sets for a contact also goes to
     /// the contact, reversed, so its replies come back direct. Off by default.
     pub round_trip_path: bool,
@@ -149,6 +157,7 @@ impl Default for CompanionPrefs {
             tx_delay_factor: 0.5,
             direct_tx_delay_factor: 0.2,
             ble_pin: 0,
+            ble_name: String::new(),
             advert_loc_policy: ADVERT_LOC_NONE,
             autoadd_config: 0,
             autoadd_max_hops: 0,
@@ -165,6 +174,8 @@ impl Default for CompanionPrefs {
             default_scope_key: [0; 16],
             tz_offset: 0.0,
             ui_show_clock: false,
+            ui_auto_off_secs: 60,
+            ui_gps_once: false,
             #[cfg(feature = "net")]
             wifi_ssid: String::new(),
             #[cfg(feature = "net")]
@@ -175,6 +186,7 @@ impl Default for CompanionPrefs {
             gps_interval: 0,
             adc_multiplier: 0.0,
             batt: Default::default(),
+            gps: Default::default(),
             round_trip_path: false,
             flood_guard: false,
             ota_roots: crate::release::default_roots(),
@@ -217,6 +229,22 @@ impl CompanionPrefs {
         self.flood_advert_interval = self.flood_advert_interval.min(168);
     }
 
+    /// How long the screen stays lit after a press, ms.
+    pub fn screen_on_ms(&self) -> u64 {
+        match self.ui_auto_off_secs {
+            0 => 1 << 40, // decades
+            s => s as u64 * 1000,
+        }
+    }
+
+    /// The name advertised over BLE.
+    pub fn ble_name(&self) -> String {
+        match self.ble_name.is_empty() {
+            true => alloc::format!("MeshCore-{}", self.node_name),
+            false => self.ble_name.clone(),
+        }
+    }
+
     pub fn is_repeat_enabled(&self) -> bool {
         !self.disable_fwd
     }
@@ -242,6 +270,7 @@ impl CompanionPrefs {
         let _ = writeln!(s, "f_txdelay={}", Shortest(self.tx_delay_factor));
         let _ = writeln!(s, "d_txdelay={}", Shortest(self.direct_tx_delay_factor));
         let _ = writeln!(s, "pin={}", self.ble_pin);
+        let _ = writeln!(s, "ble_name={}", escape(&self.ble_name));
         let _ = writeln!(s, "adv_loc={}", self.advert_loc_policy);
         let _ = writeln!(s, "auto_add={}", self.autoadd_config);
         let _ = writeln!(s, "auto_max={}", self.autoadd_max_hops);
@@ -258,6 +287,8 @@ impl CompanionPrefs {
         let _ = writeln!(s, "defs_key={}", to_hex(&self.default_scope_key));
         let _ = writeln!(s, "tz_offset={}", Shortest(self.tz_offset));
         let _ = writeln!(s, "ui_show_clock={}", b(self.ui_show_clock));
+        let _ = writeln!(s, "ui_auto_off={}", self.ui_auto_off_secs);
+        let _ = writeln!(s, "ui_gps_once={}", b(self.ui_gps_once));
         #[cfg(feature = "net")]
         {
             let _ = writeln!(s, "wifi_ssid={}", escape(&self.wifi_ssid));
@@ -269,6 +300,7 @@ impl CompanionPrefs {
         let _ = writeln!(s, "gps_int={}", self.gps_interval);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
         self.batt.serialize(&mut s);
+        self.gps.serialize(&mut s);
         let _ = writeln!(s, "rt_path={}", b(self.round_trip_path));
         let _ = writeln!(s, "flood_guard={}", b(self.flood_guard));
         let _ = writeln!(s, "ota_root={}", join_fingerprints(&self.ota_roots, ","));
@@ -312,6 +344,7 @@ impl CompanionPrefs {
                 "f_txdelay" => p.tx_delay_factor = atof(v) as f32,
                 "d_txdelay" => p.direct_tx_delay_factor = atof(v) as f32,
                 "pin" => p.ble_pin = atoi(v),
+                "ble_name" => p.ble_name = truncate_str(&unescape(v), NAME_MAX),
                 "adv_loc" => p.advert_loc_policy = u8v(),
                 "auto_add" => p.autoadd_config = u8v(),
                 "auto_max" => p.autoadd_max_hops = u8v(),
@@ -333,6 +366,8 @@ impl CompanionPrefs {
                 }
                 "tz_offset" => p.tz_offset = (atof(v) as f32).clamp(-12.0, 14.0),
                 "ui_show_clock" => p.ui_show_clock = atoi(v) != 0,
+                "ui_auto_off" => p.ui_auto_off_secs = atoi(v).min(u16::MAX as u32) as u16,
+                "ui_gps_once" => p.ui_gps_once = flag(),
                 #[cfg(feature = "net")]
                 "wifi_ssid" => p.wifi_ssid = unescape(v),
                 #[cfg(feature = "net")]
@@ -343,6 +378,7 @@ impl CompanionPrefs {
                 "gps_int" => p.gps_interval = atoi(v),
                 "adc_mult" => p.adc_multiplier = atof(v) as f32,
                 "batt_cutoff" | "batt_resume" | "batt_sleep" => p.batt.load(k, v),
+                "gps_period" | "gps_ffix" | "gps_guard" | "gps_fence" => p.gps.load(k, v),
                 "rt_path" => p.round_trip_path = flag(),
                 "flood_guard" => p.flood_guard = flag(),
                 "ota_root" => p.ota_roots = parse_fingerprints(v).unwrap_or_default(),
