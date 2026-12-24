@@ -63,5 +63,6 @@ pub const MAX_GROUP_DATA_LENGTH: usize = MAX_PACKET_PAYLOAD - CIPHER_BLOCK_SIZE 
 pub const MAX_PATH_SIZE: usize = 64;
 pub const MAX_TRANS_UNIT: usize = 255;
 
-/// Firmware version reported to admin clients (mirrors the upstream release we track).
-pub const FIRMWARE_VERSION: &str = "v1.18.0-rs";
+/// Firmware version reported to admin clients (mirrors the upstream release we track; `-dg` = this
+/// fork). At most 20 bytes: the device info's field.
+pub const FIRMWARE_VERSION: &str = "v1.18.0-rs-dg";
