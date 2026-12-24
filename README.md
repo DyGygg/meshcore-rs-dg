@@ -612,7 +612,12 @@ sudo usermod -aG dialout $USER                       # Linux: доступ к US
 pip install meshcore
 cargo build --release -p ota-delta
 python tools/ota-lora/meshcore_ota.py --port COM4 --node PKIO --password-file pw.txt firmware.bin
+python tools/ota-lora/meshcore_ota.py --tcp 192.168.1.50:5000 --node PKIO firmware.bin   # компаньон в Wi-Fi
 ```
+
+Компаньон подключается по USB (`--port`), BLE (`--ble <адрес>`, после сопряжения) или Wi-Fi (`--tcp <адрес>[:порт]`,
+по умолчанию порт 5000). Если его ключ есть среди админов репитера, пароль не нужен: на вопрос скрипта
+просто нажмите Enter.
 
 Репитер сообщает SHA-256 работающего образа. Если этот образ есть в хранилище
 `firmware/models/heltec/images/`, по эфиру уходит только дельта: при SF7/BW62.5 типичное обновление —

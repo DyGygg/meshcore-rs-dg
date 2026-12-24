@@ -7,6 +7,9 @@ encrypted with the admin's shared secret, so only a logged-in admin can push fir
     espflash save-image --chip esp32s3 --flash-size 16mb <elf> firmware.bin
     python meshcore_ota.py --port COM4 --node PKIO --password-file pw.txt firmware.bin
     python meshcore_ota.py --ble D8:E6:C5:14:21:A8 --node PKIO ...   # a companion over BLE
+    python meshcore_ota.py --tcp 192.168.1.50:5000 --node PKIO ...   # a companion on Wi-Fi
+
+A companion whose key is an admin in the repeater's ACL logs in with an empty password (just Enter).
 
 Delta updates: the repeater reports the SHA-256 of the image it runs; if that image is in the
 image store (--images, default firmware/models/heltec/images), only a bsdiff patch is sent (made by
@@ -195,8 +198,10 @@ class Ota:
 async def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("image")
-    ap.add_argument("--port", help="the companion's serial port")
-    ap.add_argument("--ble", help="or its BLE address (paired with this computer first)")
+    link_args = ap.add_mutually_exclusive_group()
+    link_args.add_argument("--port", help="the companion's serial port")
+    link_args.add_argument("--ble", help="or its BLE address (paired with this computer first)")
+    link_args.add_argument("--tcp", help="or host[:port] of its Wi-Fi interface (port 5000 by default)")
     ap.add_argument("--node", help="repeater contact name (or public key prefix)")
     ap.add_argument("--password", help="admin password (other users see it in the process list: "
                     "prefer --password-file, or leave both out to be asked)")
@@ -211,12 +216,17 @@ async def main():
                     help="if staging has no room for a rollback plan, install the verified image without rollback")
     ap.add_argument("--register", action="store_true", help="only add the image to the store (flashed over USB)")
     args = ap.parse_args()
+    # node names carry emoji, which a Windows console's code page may not have
+    sys.stdout.reconfigure(errors="replace")
 
     if args.register:
         log(f"stored as {store_image(args.images, load_firmware(args.image)[0])}")
         return
-    if not (args.port or args.ble) or not args.node:
-        sys.exit("--port (or --ble) and --node are required")
+    if not (args.port or args.ble or args.tcp) or not args.node:
+        sys.exit("--port (or --ble, --tcp) and --node are required")
+    host, _, tcp_port = (args.tcp or "").partition(":")
+    if args.tcp and not (host and (tcp_port or "5000").isdigit()):
+        ap.error("--tcp: host or host:port")
 
     password = args.password
     if args.password_file:
@@ -231,8 +241,15 @@ async def main():
 
     if args.ble:
         mc = await MeshCore.create_ble(args.ble, only_error=True)
+    elif args.tcp:
+        try:
+            mc = await asyncio.wait_for(MeshCore.create_tcp(host, int(tcp_port or 5000), only_error=True), 30)
+        except (OSError, asyncio.TimeoutError) as e:
+            sys.exit(f"no connection to {args.tcp}: {e or 'timed out'}")
     else:
         mc = await MeshCore.create_serial(args.port, 115200, only_error=True)
+    if mc is None:
+        sys.exit("the companion does not answer")
     try:
         info = (await mc.commands.send_appstart()).payload
         sf, bw, cr = info["radio_sf"], info["radio_bw"], info["radio_cr"]
