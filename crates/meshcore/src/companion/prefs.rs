@@ -84,6 +84,8 @@ pub struct CompanionPrefs {
     /// Battery reading calibration (`set adc.multiplier`, the `adc_multiplier` custom variable,
     /// as a repeater's) on boards that take one; 0 = the board's own.
     pub adc_multiplier: f32,
+    /// The low-battery cutoff (`batt.cutoff`, `batt.resume`, `batt.sleep`); off by default.
+    pub batt: crate::battery::CutoffPrefs,
     /// Round-trip manual paths (`set rtpath on`): a path the app sets for a contact also goes to
     /// the contact, reversed, so its replies come back direct. Off by default.
     pub round_trip_path: bool,
@@ -172,6 +174,7 @@ impl Default for CompanionPrefs {
             gps_enabled: false,
             gps_interval: 0,
             adc_multiplier: 0.0,
+            batt: Default::default(),
             round_trip_path: false,
             flood_guard: false,
             ota_roots: crate::release::default_roots(),
@@ -265,6 +268,7 @@ impl CompanionPrefs {
         let _ = writeln!(s, "gps={}", b(self.gps_enabled));
         let _ = writeln!(s, "gps_int={}", self.gps_interval);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
+        self.batt.serialize(&mut s);
         let _ = writeln!(s, "rt_path={}", b(self.round_trip_path));
         let _ = writeln!(s, "flood_guard={}", b(self.flood_guard));
         let _ = writeln!(s, "ota_root={}", join_fingerprints(&self.ota_roots, ","));
@@ -338,6 +342,7 @@ impl CompanionPrefs {
                 "gps" => p.gps_enabled = flag(),
                 "gps_int" => p.gps_interval = atoi(v),
                 "adc_mult" => p.adc_multiplier = atof(v) as f32,
+                "batt_cutoff" | "batt_resume" | "batt_sleep" => p.batt.load(k, v),
                 "rt_path" => p.round_trip_path = flag(),
                 "flood_guard" => p.flood_guard = flag(),
                 "ota_root" => p.ota_roots = parse_fingerprints(v).unwrap_or_default(),

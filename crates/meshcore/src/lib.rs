@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod advert;
+pub mod battery;
 #[cfg(feature = "net")]
 pub mod bridge;
 pub mod companion;

@@ -19,6 +19,7 @@ use embassy_futures::select::{Either3, select3};
 use embassy_time::{Instant, Timer};
 use embedded_storage::nor_flash::NorFlash;
 use log::{error, info, warn};
+use meshcore::battery::{CutoffAction, CutoffMonitor};
 use meshcore::companion::{BlobStore, Board as BoardInfo, Companion, CompanionPrefs, RecentMessage};
 use meshcore::fwshare::FwStore;
 use meshcore::fwstate::FwState;
@@ -120,6 +121,27 @@ pub trait Board {
     /// Off until the button is pressed (the radio sleeps already, the button is up). May return:
     /// the loop then waits for nothing.
     fn power_off(&mut self) {}
+    /// The board can go off for a while on a low battery (`batt.cutoff`): it implements
+    /// [`Self::power_off_for`], [`Self::woke_by_timer`] and the `usb_host_*` pair.
+    fn batt_cutoff_supported(&self) -> bool {
+        false
+    }
+    /// As [`Self::power_off`], but the board starts again by itself after `secs`.
+    fn power_off_for(&mut self, _secs: u32) {
+        self.power_off()
+    }
+    /// This boot is the timer's end of a [`Self::power_off_for`].
+    fn woke_by_timer(&self) -> bool {
+        false
+    }
+    /// A USB host is on the port: the battery's cutoff waits.
+    fn usb_host_active(&mut self) -> bool {
+        false
+    }
+    /// The same right after a boot: wait a moment for a host to show.
+    async fn usb_host_appears(&mut self) -> bool {
+        false
+    }
     async fn battery_mv(&mut self) -> u16 {
         0
     }
@@ -499,6 +521,21 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
             platform.feed_watchdog();
         }
     }
+
+    let batt_mv = battery_mv(&mut board, prefs.adc_multiplier).await;
+    if board.woke_by_timer() {
+        // the clock stood still through the low-battery sleep
+        if let Some(t) = platform.ram_clock() {
+            platform.set_ram_clock(t.saturating_add(prefs.batt.sleep_secs()));
+        }
+        // not charged enough yet: sleep on (only a radio that is set up takes the sleep command)
+        if prefs.batt.stay_asleep(batt_mv, false) && !board.usb_host_appears().await {
+            info!("battery {batt_mv} mV, below batt.resume: sleeping on");
+            let _ = radio.sleep();
+            board.power_off_for(prefs.batt.sleep_secs());
+        }
+    }
+
     let mut entropy = [0u8; 64];
     entropy[..32].copy_from_slice(&trng);
     let _ = radio.random_bytes(&mut entropy[32..]).await;
@@ -521,7 +558,6 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
         id
     });
     info!("Companion ID: {}", to_hex(self_id.pub_key()));
-    let batt_mv = battery_mv(&mut board, prefs.adc_multiplier).await;
     platform.feed_watchdog();
 
     // ---- mesh
@@ -548,6 +584,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
         has_screen: board.has_screen(),
         has_led: board.has_led(),
         adc_multiplier: board.adc_multiplier(),
+        batt_cutoff_supported: board.batt_cutoff_supported(),
         fem_lna_controllable: board.lna_controllable(),
         sensor_scan: board.sensor_scan(),
         ..Default::default()
@@ -616,6 +653,9 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
     let mut next_clock_save = now_ms() + CLOCK_SAVE_INTERVAL_MS;
     let mut last_clock = mesh.ctx.current_time();
     let mut contact_save = ContactSave::default();
+    let mut cutoff = CutoffMonitor::default();
+    // the power-off asked for is the battery's: the board starts again after so many seconds
+    let mut low_batt_sleep: Option<u32> = None;
     let mut reboot_at: Option<u64> = None;
     let confirm_at = now_ms() + TRIAL_HEALTHY_MS;
     mesh.app.board.fw_trial_until = in_trial.then_some(confirm_at);
@@ -753,6 +793,14 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
             next_batt = now + 60_000;
             mesh.app.board.batt_mv = battery_mv(&mut board, mesh.app.prefs.adc_multiplier).await;
             mesh.app.board.mcu_temp_c = board.mcu_temp_c().await;
+            let batt_mv = mesh.app.board.batt_mv;
+            if let Some(action) = cutoff.on_reading(&mesh.app.prefs.batt, batt_mv, board.usb_host_active()) {
+                info!("battery {batt_mv} mV, below batt.cutoff");
+                if let CutoffAction::SleepSecs(secs) = action {
+                    low_batt_sleep = Some(secs);
+                }
+                mesh.app.effects.power_off = true;
+            }
         }
         if now >= next_sensors {
             next_sensors = now + SENSOR_INTERVAL_MS;
@@ -1014,7 +1062,10 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
                 platform.feed_watchdog();
                 Timer::after_millis(50).await;
             }
-            board.power_off();
+            match low_batt_sleep {
+                Some(secs) => board.power_off_for(secs),
+                None => board.power_off(),
+            }
             loop {
                 Timer::after_secs(3600).await;
             }

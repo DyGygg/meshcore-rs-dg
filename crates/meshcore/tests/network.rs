@@ -901,6 +901,25 @@ fn adc_multiplier_calibrates_the_battery_reading() {
     assert_eq!(r.app.adc_multiplier(), Some(1.815));
 }
 
+/// The low-battery cutoff: only on boards that can sleep by the timer, off until set, kept in prefs.
+#[test]
+fn battery_cutoff_is_off_until_set() {
+    let mut r = repeater(1);
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "get batt.cutoff"), "Error: unsupported");
+
+    r.app.board.batt_cutoff_supported = true;
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert_eq!(cmd("get batt.cutoff"), "> off");
+    assert_eq!(cmd("get batt.resume"), "> 3.60V");
+    assert_eq!(cmd("get batt.sleep"), "> 30 min");
+    assert_eq!(cmd("set batt.cutoff 3.1"), "OK - batt cutoff 3.10V");
+    assert_eq!(cmd("set batt.resume 3.8"), "OK - batt resume 3.80V");
+    assert_eq!(cmd("set batt.sleep 60"), "OK - batt sleep 60 min");
+    assert!(r.app.take_effects().save_prefs);
+    let saved = NodePrefs::deserialize(&r.app.prefs.serialize());
+    assert_eq!((saved.batt.cutoff_mv, saved.batt.resume_mv, saved.batt.sleep_mins), (3100, 3800, 60));
+}
+
 /// `wifi.enabled off` keeps the network for later, on by default and for prefs saved before it.
 #[test]
 fn wifi_switches_off_without_forgetting_the_network() {

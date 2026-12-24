@@ -25,6 +25,7 @@ use esp_hal::rng::Rng;
 use esp_println::print;
 use log::{info, warn};
 
+use meshcore::battery::{CutoffAction, CutoffMonitor};
 use meshcore::crypto;
 use meshcore::gps::GpsReading;
 use meshcore::identity::LocalIdentity;
@@ -200,6 +201,11 @@ pub trait RepeaterBoard {
     fn default_tx_dbm(&self) -> i8;
     /// The board's own battery multiplier for `set adc.multiplier`; none = unsupported.
     fn adc_multiplier(&self) -> Option<f32>;
+    /// The board can go off for a while on a low battery (`batt.cutoff`): it implements
+    /// [`Self::power_off_for`], [`Self::woke_by_timer`] and [`Self::usb_host_appears`].
+    fn batt_cutoff_supported(&self) -> bool {
+        false
+    }
     /// A GPS receiver is wired (`gps` CLI).
     fn has_gps(&self) -> bool;
     /// A screen is present (the on-device interface runs).
@@ -281,6 +287,18 @@ pub trait RepeaterBoard {
     /// Turn the board off (front end, radio hold, screen, deep sleep until the button). The radio
     /// is already asleep. Physically does not return (deep sleep), but need not be typed so.
     async fn power_off(&mut self);
+    /// As [`Self::power_off`], but the board starts again by itself after `secs`.
+    async fn power_off_for(&mut self, _secs: u32) {
+        self.power_off().await
+    }
+    /// This boot is the timer's end of a [`Self::power_off_for`].
+    fn woke_by_timer(&self) -> bool {
+        false
+    }
+    /// Right after a boot: wait a moment for a USB host to show on the port.
+    async fn usb_host_appears(&mut self) -> bool {
+        false
+    }
 }
 
 fn now_ms() -> u64 {
@@ -368,7 +386,13 @@ fn start_room(store: &Option<SharedStore<'_>>, rep: &Mesh<Repeater>, entropy: &[
     });
     prefs.radio = rp.radio;
     prefs.tx_power_dbm = rp.tx_power_dbm;
-    let board = BoardInfo { wifi_ota_ssid: None, ble_ota_name: None, adc_multiplier: None, ..rep.app.board.clone() };
+    let board = BoardInfo {
+        wifi_ota_ssid: None,
+        ble_ota_name: None,
+        adc_multiplier: None,
+        batt_cutoff_supported: false,
+        ..rep.app.board.clone()
+    };
     let ctx = MeshCtx::new(id.clone(), rng_seed, rep.ctx.radio, rep.ctx.current_time());
     let mut room = Mesh::new(ctx, Repeater::new_room_server(prefs, board));
     if let Some(acl) = load(store, Blob::RoomAcl) {
@@ -559,6 +583,22 @@ where
         Shortest(prefs.radio.freq_mhz), Shortest(prefs.radio.bw_khz), prefs.radio.sf, prefs.radio.cr, prefs.tx_power_dbm
     );
 
+    // ---- battery (the board applies its own scale)
+    let set_multiplier = (prefs.adc_multiplier > 0.0).then_some(prefs.adc_multiplier);
+    let batt_mv = board.battery_mv(set_multiplier).await;
+    if board.woke_by_timer() {
+        // the clock stood still through the low-battery sleep
+        if let Some(t) = clock_cell::load() {
+            clock_cell::store(t.saturating_add(prefs.batt.sleep_secs()));
+        }
+        // not charged enough yet: sleep on (only a radio that is set up takes the sleep command)
+        if prefs.batt.stay_asleep(batt_mv, false) && !board.usb_host_appears().await {
+            println!("Battery {batt_mv} mV, below batt.resume: sleeping on");
+            let _ = radio.sleep();
+            board.power_off_for(prefs.batt.sleep_secs()).await;
+        }
+    }
+
     // ---- entropy: hardware TRNG (from the board) mixed with the radio's RSSI noise
     let mut entropy = [0u8; 64];
     entropy[..32].copy_from_slice(&trng_entropy);
@@ -586,9 +626,6 @@ where
     };
     println!("Repeater ID: {}", to_hex(self_id.pub_key()));
 
-    // ---- battery (the board applies its own scale)
-    let set_multiplier = (prefs.adc_multiplier > 0.0).then_some(prefs.adc_multiplier);
-    let batt_mv = board.battery_mv(set_multiplier).await;
     // the chip's own thermometer for telemetry, refreshed with the battery
     let mut mcu_temp = McuTemp::new();
     reset::feed();
@@ -618,6 +655,7 @@ where
         wifi_ota_ssid: slots.map(|_| ota_ssid(&prefs.node_name)),
         ble_ota_name: slots.map(|_| ota_ssid(&prefs.node_name)),
         adc_multiplier: board.adc_multiplier(),
+        batt_cutoff_supported: board.batt_cutoff_supported(),
         has_gps: board.has_gps(),
         has_screen: board.has_screen(),
         has_led: true,
@@ -814,6 +852,9 @@ where
     let (mut gps_fix_since, mut next_gps_time) = (None::<u64>, 0u64);
     let mut reboot_at: Option<u64> = None;
     let mut power_off_at: Option<u64> = None;
+    let mut cutoff = CutoffMonitor::default();
+    // the power-off under way is the battery's: the board starts again after so many seconds
+    let mut low_batt_sleep: Option<u32> = None;
     let mut ble_until: Option<u64> = None;
     let confirm_at = now_ms() + TRIAL_HEALTHY_MS;
     mesh.app.board.fw_trial_until = in_trial.then_some(confirm_at);
@@ -1021,6 +1062,16 @@ where
             if let Some(r) = room.as_mut() {
                 r.app.board.batt_mv = mesh.app.board.batt_mv;
                 r.app.board.mcu_temp_c = mesh.app.board.mcu_temp_c;
+            }
+            let batt_mv = mesh.app.board.batt_mv;
+            if let Some(action) = cutoff.on_reading(&mesh.app.prefs.batt, batt_mv, board.usb_host_active())
+                && power_off_at.is_none()
+            {
+                println!("Battery {batt_mv} mV, below batt.cutoff");
+                if let CutoffAction::SleepSecs(secs) = action {
+                    low_batt_sleep = Some(secs);
+                }
+                mesh.app.effects.power_off = true;
             }
         }
 
@@ -1456,7 +1507,10 @@ where
         if power_off_at.is_some_and(|t| now >= t) {
             save(&store, Blob::Clock, &mesh.ctx.current_time().to_le_bytes());
             let _ = radio.sleep();
-            board.power_off().await;
+            match low_batt_sleep {
+                Some(secs) => board.power_off_for(secs).await,
+                None => board.power_off().await,
+            }
         }
         if in_trial && now >= confirm_at {
             if let Some(s) = &store {

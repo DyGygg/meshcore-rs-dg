@@ -31,7 +31,7 @@ use crate::display::{Oled, SharedI2c, i2c_config};
 use crate::power::Sleeper;
 use crate::radio::EspIrq;
 use crate::sx1262::Sx1262;
-use crate::{ConsolePins, ExtPins, FemPins, FrontEnd, Variant, gps, reset, storage};
+use crate::{ConsolePins, ExtPins, FemPins, FrontEnd, Variant, gps, power, reset, storage};
 
 const WATCHDOG_SECS: u64 = 30;
 /// SX1262 output; the V4's FEM PA makes ~22 dBm of 10 dBm.
@@ -89,17 +89,29 @@ impl<V: Variant> Board for Heltec<'_, V> {
 
     /// As the repeater's: deep sleep until the button, the front end unpowered.
     fn power_off(&mut self) {
-        gps::GPS_ON.signal(false);
-        self.fem.power_off();
-        // the radio sleeps until NSS goes low: keep it high while the chip's pins are off
-        let mut nss =
-            Output::new(unsafe { esp_hal::peripherals::GPIO8::steal() }, Level::High, OutputConfig::default());
-        nss.set_pad_hold(true);
-        self.led.set_low();
-        if let Some(o) = self.oled.as_mut() {
-            o.set_on(false);
-        }
+        self.shut_down();
         self.sleeper.power_off(&mut self.button);
+    }
+
+    fn batt_cutoff_supported(&self) -> bool {
+        true
+    }
+
+    fn power_off_for(&mut self, secs: u32) {
+        self.shut_down();
+        self.sleeper.power_off_for(&mut self.button, secs);
+    }
+
+    fn woke_by_timer(&self) -> bool {
+        power::woke_by_timer()
+    }
+
+    fn usb_host_active(&mut self) -> bool {
+        self.sleeper.usb_host_active()
+    }
+
+    async fn usb_host_appears(&mut self) -> bool {
+        self.sleeper.usb_host_appears().await
     }
 
     async fn battery_mv(&mut self) -> u16 {
@@ -172,6 +184,22 @@ impl<V: Variant> Board for Heltec<'_, V> {
             o.set_on(false);
         }
         self.screen.forget();
+    }
+}
+
+impl<V: Variant> Heltec<'_, V> {
+    /// Everything around the chip off: ready for deep sleep.
+    fn shut_down(&mut self) {
+        gps::GPS_ON.signal(false);
+        self.fem.power_off();
+        // the radio sleeps until NSS goes low: keep it high while the chip's pins are off
+        let mut nss =
+            Output::new(unsafe { esp_hal::peripherals::GPIO8::steal() }, Level::High, OutputConfig::default());
+        nss.set_pad_hold(true);
+        self.led.set_low();
+        if let Some(o) = self.oled.as_mut() {
+            o.set_on(false);
+        }
     }
 }
 

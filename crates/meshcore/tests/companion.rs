@@ -1336,6 +1336,25 @@ fn adc_multiplier_on_a_companion() {
     assert_eq!(a.app.adc_multiplier(), Some(5.42));
 }
 
+/// `batt.cutoff` and the rest as on a repeater: only on boards that can sleep by the timer, off
+/// until set, kept in prefs.
+#[test]
+fn battery_cutoff_on_a_companion() {
+    let mut a = companion(1, "Alice");
+    let cli = |m: &mut Mesh<Companion>, s: &str| m.app.handle_command(&mut m.ctx, false, s);
+    assert_eq!(cli(&mut a, "set batt.cutoff 3.0"), "Error: unsupported");
+    assert!(!a.app.take_effects().save_prefs);
+
+    a.app.board.batt_cutoff_supported = true;
+    assert_eq!(cli(&mut a, "get batt.cutoff"), "> off");
+    assert_eq!(cli(&mut a, "set batt.cutoff 5"), "Error: range is 2.7-3.4V (2700-3400mV) or off");
+    assert!(!a.app.take_effects().save_prefs);
+    assert_eq!(cli(&mut a, "set batt.cutoff 3.0"), "OK - batt cutoff 3.00V");
+    assert!(a.app.take_effects().save_prefs);
+    let saved = CompanionPrefs::deserialize(&a.app.prefs.serialize(), 22);
+    assert_eq!((saved.batt.cutoff_mv, saved.batt.resume_mv, saved.batt.sleep_mins), (3000, 3600, 30));
+}
+
 /// `radio.fem.rxgain` as on a repeater: only on boards whose front end can switch its LNA, over
 /// the CLI and as a custom variable, kept in prefs; off until turned on.
 #[test]

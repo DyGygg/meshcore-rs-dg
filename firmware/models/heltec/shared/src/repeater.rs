@@ -33,7 +33,7 @@ use crate::ota::SharedStore;
 use crate::power::Sleeper;
 use crate::radio::EspIrq;
 use crate::sx1262::Sx1262;
-use crate::{ConsolePins, ExtPins, FemPins, FrontEnd, Variant, gps, reset, storage};
+use crate::{ConsolePins, ExtPins, FemPins, FrontEnd, Variant, gps, power, reset, storage};
 
 /// Longest legitimate stall is one max-length SF12 transmission (~10 s).
 const WATCHDOG_SECS: u64 = 30;
@@ -204,6 +204,32 @@ impl<V: Variant> RepeaterBoard for Heltec<'_, V> {
     }
 
     async fn power_off(&mut self) {
+        self.shut_down().await;
+        self.sleeper.power_off(&mut self.button);
+    }
+
+    fn batt_cutoff_supported(&self) -> bool {
+        true
+    }
+
+    async fn power_off_for(&mut self, secs: u32) {
+        gps::GPS_ON.signal(false);
+        self.shut_down().await;
+        self.sleeper.power_off_for(&mut self.button, secs);
+    }
+
+    fn woke_by_timer(&self) -> bool {
+        power::woke_by_timer()
+    }
+
+    async fn usb_host_appears(&mut self) -> bool {
+        self.sleeper.usb_host_appears().await
+    }
+}
+
+impl<V: Variant> Heltec<'_, V> {
+    /// Everything around the chip off, the button up: ready for deep sleep.
+    async fn shut_down(&mut self) {
         self.fem.power_off();
         // the radio sleeps until NSS goes low: keep it high while the chip's pins are off
         let mut nss =
@@ -219,7 +245,6 @@ impl<V: Variant> RepeaterBoard for Heltec<'_, V> {
             Timer::after_millis(50).await;
         }
         Timer::after_millis(100).await;
-        self.sleeper.power_off(&mut self.button);
     }
 }
 

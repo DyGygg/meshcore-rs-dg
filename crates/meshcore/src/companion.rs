@@ -488,6 +488,8 @@ pub struct Board {
     /// The board's own battery multiplier if `set adc.multiplier` calibrates its reading; none =
     /// unsupported.
     pub adc_multiplier: Option<f32>,
+    /// The board can sleep by the timer and look at the battery again (`batt.cutoff`).
+    pub batt_cutoff_supported: bool,
     /// The front end has a switchable LNA: `radio.fem.rxgain` and its `fem_rxgain` custom
     /// variable are offered.
     pub fem_lna_controllable: bool,
@@ -534,6 +536,7 @@ impl Default for Board {
             has_led: false,
             gps: None,
             adc_multiplier: None,
+            batt_cutoff_supported: false,
             fem_lna_controllable: false,
             altitude_m: 0.0,
             sensor_lpp: Vec::new(),

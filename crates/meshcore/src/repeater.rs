@@ -290,6 +290,8 @@ pub struct BoardInfo {
     /// The board's own battery multiplier (millivolts per ADC step) if `set adc.multiplier`
     /// calibrates its reading; none = unsupported.
     pub adc_multiplier: Option<f32>,
+    /// The board can sleep by the timer and look at the battery again (`batt.cutoff`).
+    pub batt_cutoff_supported: bool,
     /// Environment sensors as CayenneLPP records (`crate::lpp`; channel 2 on, as upstream numbers
     /// them), kept by the firmware: telemetry carries them to clients allowed environment data.
     pub sensor_lpp: Vec<u8>,
@@ -2106,6 +2108,12 @@ impl Repeater {
         if cmd.trim() == "send mqtt.status" {
             self.effects.send_mqtt_status = true;
             return "OK".into();
+        }
+        if let Some((reply, changed)) = self.prefs.batt.command(cmd, self.board.batt_cutoff_supported, self.board.batt_mv) {
+            if changed {
+                self.save_prefs();
+            }
+            return reply;
         }
         if let Some(cfg) = cmd.strip_prefix("get ") {
             return self.handle_get(ctx, serial, cfg);

@@ -115,6 +115,8 @@ pub struct NodePrefs {
     /// Battery reading calibration (`set adc.multiplier`, upstream `adc_mult`) on boards that take
     /// one; 0 = the board's own.
     pub adc_multiplier: f32,
+    /// The low-battery cutoff (`batt.cutoff`, `batt.resume`, `batt.sleep`); off by default.
+    pub batt: crate::battery::CutoffPrefs,
     /// Pick the coding rate per hop from the link SNR (direct packets to known neighbours).
     pub dynamic_cr: bool,
     /// Ring size of the duplicate-packet table (`set seen.size 160..512`, default 160).
@@ -255,6 +257,7 @@ impl Default for NodePrefs {
             gps_enabled: false,
             gps_interval_mins: GPS_MINUTES_PER_HOUR,
             adc_multiplier: 0.0,
+            batt: Default::default(),
             dynamic_cr: false,
             seen_size: crate::tables::MAX_PACKET_HASHES as u16,
             flood_ttl: 0,
@@ -445,6 +448,7 @@ impl NodePrefs {
         let _ = writeln!(s, "gps={}", b(self.gps_enabled));
         let _ = writeln!(s, "gps_interval={}", self.gps_interval_mins);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
+        self.batt.serialize(&mut s);
         let _ = writeln!(s, "dyn_cr={}", b(self.dynamic_cr));
         let _ = writeln!(s, "seen_size={}", self.seen_size);
         let _ = writeln!(s, "flood_ttl={}", self.flood_ttl);
@@ -539,6 +543,7 @@ impl NodePrefs {
                     }
                 }
                 "adc_mult" => p.adc_multiplier = (atof(v) as f32).clamp(0.0, 10.0),
+                "batt_cutoff" | "batt_resume" | "batt_sleep" => p.batt.load(k, v),
                 "dyn_cr" => p.dynamic_cr = flag(),
                 "seen_size" => p.seen_size = atoi(v).min(u16::MAX as u32) as u16,
                 "flood_ttl" => p.flood_ttl = u8v(),
