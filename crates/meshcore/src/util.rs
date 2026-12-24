@@ -38,6 +38,21 @@ pub fn valid_utf8_prefix_len(text: &[u8], max_bytes: usize) -> usize {
     offset
 }
 
+/// The text of a decrypted message (`mesh::isValidUtf8TextAndPadding`): UTF-8 without control
+/// characters, then nothing but the cipher's zero padding. Right after the terminating zero there
+/// may be an extended attempt number (4 to 254).
+pub fn is_text_and_padding(data: &[u8]) -> bool {
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    let (text, padding) = data.split_at(end);
+    let padding = match padding {
+        [0, 4..=0xFE, rest @ ..] => rest,
+        rest => rest,
+    };
+    padding.iter().all(|&b| b == 0)
+        && text.iter().all(|&b| b >= 0x20 || matches!(b, b'\t' | b'\n' | b'\r'))
+        && core::str::from_utf8(text).is_ok()
+}
+
 /// Upper-case hex, as upstream `Utils::toHex`.
 /// The start of a public key, as people type it: 8 to 64 hex digits, an even count.
 pub fn parse_key_prefix(s: &str) -> Option<alloc::vec::Vec<u8>> {

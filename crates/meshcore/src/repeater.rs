@@ -41,6 +41,7 @@ use crate::{CIPHER_BLOCK_SIZE, FIRMWARE_VERSION, MAX_ADVERT_DATA_SIZE, MAX_PACKE
 
 mod autoupdate;
 pub mod room;
+mod telemetry;
 mod timeserve;
 pub use room::{FIRMWARE_ROLE_ROOM, MAX_POST_TEXT_LEN, RoomClient};
 
@@ -70,6 +71,8 @@ const REQ_TYPE_GET_TELEMETRY_DATA: u8 = 0x03;
 const REQ_TYPE_GET_ACCESS_LIST: u8 = 0x05;
 const REQ_TYPE_GET_NEIGHBOURS: u8 = 0x06;
 const REQ_TYPE_GET_OWNER_INFO: u8 = 0x07;
+const REQ_TYPE_SUBSCRIBE: u8 = 0x08;
+const REQ_TYPE_UNSUBSCRIBE: u8 = 0x09;
 /// `meshcore-rs` extension request (`[0x70, subcmd, ...args]`), answered with `[tag 4][subcmd, ...body]`.
 pub const REQ_TYPE_MCRS: u8 = crate::mcrs::OPCODE;
 
@@ -115,10 +118,17 @@ pub struct ClientInfo {
     pub out_path_len: u8,
     pub out_path: [u8; MAX_PATH_SIZE],
     pub shared_secret: Secret,
-    /// By THEIR clock (replay protection, not persisted).
+    /// Of logins and texts, by THEIR clock (replay protection; the admins' are kept in flash).
     pub last_timestamp: u32,
+    /// Of requests, apart from the texts': an app polling the status must not hold up a command
+    /// typed a moment before.
+    pub last_req_timestamp: u32,
     /// By OUR clock.
     pub last_activity: u32,
+    /// Logged in with the guest or read-only password: in RAM only, and the first to be evicted.
+    pub shared_login: bool,
+    /// Telemetry it wants pushed.
+    subscription: Option<Box<telemetry::Subscription>>,
     /// Room server sync state.
     pub room: RoomClient,
 }
@@ -132,7 +142,10 @@ impl ClientInfo {
             out_path: [0; MAX_PATH_SIZE],
             shared_secret: [0; PUB_KEY_SIZE],
             last_timestamp: 0,
+            last_req_timestamp: 0,
             last_activity: 0,
+            shared_login: false,
+            subscription: None,
             room: RoomClient::default(),
         }
     }
@@ -143,6 +156,31 @@ impl ClientInfo {
 
     fn out_path(&self) -> Option<(u8, &[u8])> {
         (self.out_path_len != OUT_PATH_UNKNOWN).then_some((self.out_path_len, &self.out_path[..]))
+    }
+}
+
+/// The last CLI replies sent, as hashes of their plaintext (upstream `ReplyEchoGuard`). Both ways
+/// share one secret, so a reply sent back with the address bytes swapped decrypts as a command:
+/// it is refused.
+#[derive(Default)]
+struct ReplyEchoGuard {
+    hashes: [u32; 16],
+    next: usize,
+}
+
+impl ReplyEchoGuard {
+    /// FNV-1a, never 0 (an empty slot).
+    fn hash(plain: &[u8]) -> u32 {
+        plain.iter().fold(0x811C_9DC5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193)).max(1)
+    }
+
+    fn note(&mut self, plain: &[u8]) {
+        self.hashes[self.next] = Self::hash(plain);
+        self.next = (self.next + 1) % self.hashes.len();
+    }
+
+    fn matches(&self, plain: &[u8]) -> bool {
+        self.hashes.contains(&Self::hash(plain))
     }
 }
 
@@ -409,6 +447,9 @@ pub struct Repeater {
     bad_logins: RateLimiter,
     /// An admin's last timestamp moved since the ACL was last saved.
     stamps_dirty: bool,
+    reply_echo: ReplyEchoGuard,
+    /// When the subscribers' telemetry is compared next; 0 = nobody is subscribed.
+    next_telemetry_push: u64,
     /// Optional overflow dedup table and stale-flood TTL state (`seen.size` > 160, `flood.ttl` > 0).
     guard: Option<Box<FloodGuard>>,
 }
@@ -560,6 +601,8 @@ impl Repeater {
             wifi_ota_key: String::new(),
             bad_logins: RateLimiter::new(BAD_LOGINS_MAX, BAD_LOGINS_SECS),
             stamps_dirty: false,
+            reply_echo: ReplyEchoGuard::default(),
+            next_telemetry_push: 0,
             guard: None,
         }
     }
@@ -798,7 +841,7 @@ impl Repeater {
         let mut out = Vec::new();
         let mut stamps = Vec::from(&ACL_STAMPS_MAGIC[..]);
         let room = self.room.is_some();
-        for c in self.acl.iter().filter(|c| c.permissions != 0 && (!room || c.is_admin())) {
+        for c in self.acl.iter().filter(|c| c.permissions != 0 && !c.shared_login && (!room || c.is_admin())) {
             out.extend_from_slice(&c.id.pub_key);
             out.push(c.permissions);
             out.extend_from_slice(&c.room.sync_since.to_le_bytes());
@@ -806,7 +849,8 @@ impl Repeater {
             out.push(c.out_path_len);
             out.extend_from_slice(&c.out_path);
             out.extend_from_slice(&c.shared_secret);
-            stamps.extend_from_slice(&c.last_timestamp.to_le_bytes());
+            // one for both kinds: there is no room for two (see `ACL_STAMPS_MAGIC`)
+            stamps.extend_from_slice(&c.last_timestamp.max(c.last_req_timestamp).to_le_bytes());
         }
         if !out.is_empty() {
             out.extend_from_slice(&stamps);
@@ -830,6 +874,7 @@ impl Repeater {
             // recalculated in case our private key changed
             c.shared_secret = self_id.calc_shared_secret(&id.pub_key).unwrap_or([0; PUB_KEY_SIZE]);
             c.last_timestamp = stamps.map_or(0, |s| u32::from_le_bytes(s[k]));
+            c.last_req_timestamp = c.last_timestamp;
             self.acl.push(c);
         }
     }
@@ -846,19 +891,22 @@ impl Repeater {
         }
     }
 
-    /// Which password this is: `Some(true)` the admin's, `Some(false)` the guest's (a room's
-    /// password), `None` neither. Wrong ones are counted, whoever sends them (keys cost nothing):
-    /// past [`BAD_LOGINS_MAX`] in [`BAD_LOGINS_SECS`] none is compared until the window ends, so
+    /// Whose password this is: the admin's, the read-only role's (a repeater's only) or the guest's
+    /// (a room's password), as `PERM_ACL_*`; `None` = nobody's. Wrong ones are counted, whoever
+    /// sends them (keys cost nothing): past [`BAD_LOGINS_MAX`] in [`BAD_LOGINS_SECS`] none is compared until the window ends, so
     /// a search for the password over LoRa takes ages. An empty one is no guess and isn't counted.
-    fn check_password(&mut self, ctx: &MeshCtx, password: &[u8]) -> Option<bool> {
+    fn check_password(&mut self, ctx: &MeshCtx, password: &[u8]) -> Option<u8> {
         let now = ctx.now;
         if self.bad_logins.exhausted(now) {
             return None;
         }
+        let ro = self.prefs.ro_password.as_bytes();
         if password == self.prefs.password.as_bytes() {
-            Some(true)
+            Some(PERM_ACL_ADMIN)
+        } else if !ro.is_empty() && self.room.is_none() && password == ro {
+            Some(PERM_ACL_READ_ONLY)
         } else if password == self.prefs.guest_password.as_bytes() {
-            Some(false)
+            Some(PERM_ACL_GUEST)
         } else {
             if !password.is_empty() {
                 self.bad_logins.allow(now);
@@ -867,30 +915,43 @@ impl Repeater {
         }
     }
 
+    /// A client's decrypted message (`[timestamp][flags][text]`) is really a text, and not one of
+    /// this node's own CLI replies sent back.
+    fn is_client_text(&self, ctx: &mut MeshCtx, data: &[u8]) -> bool {
+        let text = &data[5..];
+        if !crate::util::is_text_and_padding(text) {
+            ctx.stats.err_flags |= mesh::ERR_EVENT_DIAG1;
+            return false;
+        }
+        !self.reply_echo.matches(&data[..5 + c_str(text).len()])
+    }
+
     fn get_client(&self, pubkey_prefix: &[u8]) -> Option<usize> {
         self.acl.iter().position(|c| c.id.pub_key.starts_with(pubkey_prefix))
     }
 
-    fn put_client(&mut self, id: Identity, init_perms: u8) -> usize {
+    /// The client's place in the ACL, a new one if it isn't known yet. In a full ACL it takes that
+    /// of the least active client flash doesn't keep, else of the least active non-admin; but a
+    /// guest or read-only login (`shared_login`) evicts no saved client. `None` = no place.
+    fn put_client(&mut self, id: Identity, init_perms: u8, shared_login: bool) -> Option<usize> {
         if let Some(i) = self.acl.iter().position(|c| c.id == id) {
-            return i;
+            return Some(i);
         }
-        let c = ClientInfo::new(id, init_perms);
+        let mut c = ClientInfo::new(id, init_perms);
+        c.shared_login = shared_login;
         if self.acl.len() < MAX_CLIENTS {
             self.acl.push(c);
-            return self.acl.len() - 1;
+            return Some(self.acl.len() - 1);
         }
-        // evict the least active non-admin
-        let idx = self
+        let saved = |c: &ClientInfo| c.permissions != 0 && !c.shared_login;
+        let (idx, _) = self
             .acl
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.is_admin())
-            .min_by_key(|(_, c)| c.last_activity)
-            .map(|(i, _)| i)
-            .unwrap_or(MAX_CLIENTS - 1);
+            .filter(|(_, c)| !c.is_admin() && !(shared_login && saved(c)))
+            .min_by_key(|(_, c)| (saved(c), c.last_activity))?;
         self.acl[idx] = c;
-        idx
+        Some(idx)
     }
 
     fn apply_permissions(&mut self, self_id: &LocalIdentity, pubkey: &[u8], perms: u8) -> bool {
@@ -909,8 +970,11 @@ impl Repeater {
             let Some(secret) = self_id.calc_shared_secret(&id.pub_key) else {
                 return false;
             };
-            let i = self.put_client(id, 0);
+            let Some(i) = self.put_client(id, 0, false) else {
+                return false; // full of admins
+            };
             self.acl[i].permissions = perms;
+            self.acl[i].shared_login = false;
             self.acl[i].shared_secret = secret;
         }
         true
@@ -1057,27 +1121,31 @@ impl Repeater {
     ) -> bool {
         let mut client = if password.is_empty() { self.get_client(&sender.pub_key) } else { None };
         if client.is_none() {
-            let perms = match self.check_password(ctx, password) {
-                Some(true) => PERM_ACL_ADMIN,
-                Some(false) => PERM_ACL_GUEST,
-                None => return false,
+            let Some(perms) = self.check_password(ctx, password) else {
+                return false;
             };
-            let i = self.put_client(*sender, 0);
-            let now = ctx.current_time();
+            let shared = perms != PERM_ACL_ADMIN;
+            let Some(i) = self.put_client(*sender, 0, shared) else {
+                return false; // table full
+            };
             let c = &mut self.acl[i];
             if sender_timestamp <= c.last_timestamp {
-                return false; // replay attack (or table full)
+                return false; // replay attack
             }
             c.last_timestamp = sender_timestamp;
-            c.last_activity = now;
-            c.permissions = (c.permissions & !PERM_ACL_ROLE_MASK) | perms;
+            // a password many know doesn't change a saved client's role
+            if !shared || c.permissions == 0 || c.shared_login {
+                c.permissions = (c.permissions & !PERM_ACL_ROLE_MASK) | perms;
+                c.shared_login = shared;
+            }
             c.shared_secret = *secret;
-            if perms != PERM_ACL_GUEST {
+            if !shared {
                 self.dirty_contacts_expiry = ctx.now + LAZY_CONTACTS_WRITE_DELAY;
             }
             client = Some(i);
         }
         let i = client.unwrap();
+        self.acl[i].last_activity = ctx.current_time();
         if is_flood {
             self.acl[i].out_path_len = OUT_PATH_UNKNOWN; // rediscover out_path
         }
@@ -1217,8 +1285,9 @@ impl Repeater {
                 r.extend_from_slice(&s.n_recv_direct.to_le_bytes());
                 r.extend_from_slice(&s.err_flags.to_le_bytes());
                 r.extend_from_slice(&((s.last_snr * 4.0) as i16).to_le_bytes());
-                r.extend_from_slice(&(ctx.tables.direct_dups as u16).to_le_bytes());
-                r.extend_from_slice(&(ctx.tables.flood_dups as u16).to_le_bytes());
+                for dups in [ctx.tables.direct_dups, ctx.tables.flood_dups] {
+                    r.extend_from_slice(&(dups.min(u16::MAX as u32) as u16).to_le_bytes());
+                }
                 if let Some((posted, pushes)) = self.room_stats() {
                     r.extend_from_slice(&posted.to_le_bytes());
                     r.extend_from_slice(&pushes.to_le_bytes());
@@ -1228,21 +1297,13 @@ impl Repeater {
                 }
             }
             REQ_TYPE_GET_TELEMETRY_DATA => {
-                // CayenneLPP: channel, type, big-endian value
-                let volts = (self.board.batt_mv as u32 / 10) as u16; // 0.01 V
-                r.extend_from_slice(&[TELEM_CHANNEL_SELF, LPP_VOLTAGE]);
-                r.extend_from_slice(&volts.to_be_bytes());
                 // the first byte after the type masks out what the client does not want (inverted);
                 // a guest gets the battery only
                 let guest = self.acl[client_idx].permissions & PERM_ACL_ROLE_MASK == PERM_ACL_GUEST;
-                if !guest && (!at(1) & TELEM_PERM_ENVIRONMENT) != 0 {
-                    r.extend_from_slice(&self.board.sensor_lpp);
-                }
-                if let Some(t) = self.board.mcu_temp_c {
-                    r.extend_from_slice(&[TELEM_CHANNEL_SELF, LPP_TEMPERATURE]);
-                    r.extend_from_slice(&((t * 10.0) as i16).to_be_bytes());
-                }
+                self.telemetry_lpp(!guest && (!at(1) & TELEM_PERM_ENVIRONMENT) != 0, &mut r);
             }
+            REQ_TYPE_SUBSCRIBE => self.subscribe(ctx, client_idx, &payload[1..], &mut r),
+            REQ_TYPE_UNSUBSCRIBE => self.unsubscribe(ctx, client_idx, &mut r),
             REQ_TYPE_GET_ACCESS_LIST if self.acl[client_idx].is_admin() && at(1) == 0 && at(2) == 0 => {
                 self.append_access_list(pkt, None, &mut r);
             }
@@ -1300,6 +1361,7 @@ impl Repeater {
             self.dirty_contacts_expiry,
             self.set_radio_at,
             self.revert_radio_at,
+            self.next_telemetry_push,
         ]
         .into_iter()
         .filter(|&t| t != 0)
@@ -1315,10 +1377,22 @@ impl Repeater {
     }
 }
 
+/// A CLI reply cut to what fits in one packet, at a character boundary: receivers drop a text that
+/// is not UTF-8.
+fn cli_reply_text(reply: &str) -> &[u8] {
+    const MAX: usize = MAX_PACKET_PAYLOAD - 2 - 2 - 16 - 5;
+    &reply.as_bytes()[..crate::util::valid_utf8_prefix_len(reply.as_bytes(), MAX)]
+}
+
 fn is_flood_hop_limit_exceeded(pkt: &Packet, flood_max: u8, flood_max_unscoped: u8, flood_max_advert: u8) -> bool {
     let hops = pkt.path_hash_count();
+    let unscoped = match pkt.route_type() {
+        ROUTE_TYPE_FLOOD => true,
+        ROUTE_TYPE_TRANSPORT_FLOOD => pkt.transport_codes[0] == 0, // scope 0 is no scope
+        _ => false,
+    };
     hops >= flood_max as usize
-        || (pkt.route_type() == ROUTE_TYPE_FLOOD && hops >= flood_max_unscoped as usize)
+        || (unscoped && hops >= flood_max_unscoped as usize)
         || (pkt.payload_type() == PAYLOAD_TYPE_ADVERT && hops >= flood_max_advert as usize)
 }
 
@@ -1595,7 +1669,7 @@ impl MeshApp for Repeater {
         let timestamp = read_u32(data, 0);
 
         if payload_type == PAYLOAD_TYPE_REQ {
-            if timestamp <= self.acl[i].last_timestamp {
+            if timestamp <= self.acl[i].last_req_timestamp {
                 return; // replay
             }
             let reply = self.handle_request(ctx, pkt, i, timestamp, &data[4..]);
@@ -1604,7 +1678,7 @@ impl MeshApp for Repeater {
             }
             let now = ctx.current_time();
             let client = &mut self.acl[i];
-            client.last_timestamp = timestamp;
+            client.last_req_timestamp = timestamp;
             client.last_activity = now;
             let id = client.id;
             let out = client.out_path().map(|(l, p)| (l, p.to_vec()));
@@ -1622,6 +1696,9 @@ impl MeshApp for Repeater {
         } else if payload_type == PAYLOAD_TYPE_TXT_MSG && data.len() > 5 && self.acl[i].is_admin() {
             let flags = data[4] >> 2;
             if !matches!(flags, TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND) {
+                return;
+            }
+            if !self.is_client_text(ctx, data) {
                 return;
             }
             if timestamp < self.acl[i].last_timestamp {
@@ -1664,8 +1741,8 @@ impl MeshApp for Repeater {
                 let mut temp = Vec::with_capacity(5 + reply.len());
                 temp.extend_from_slice(&ts.to_le_bytes());
                 temp.push(TXT_TYPE_CLI_DATA << 2);
-                let max_text = MAX_PACKET_PAYLOAD - 2 - 2 - 16 - 5;
-                temp.extend_from_slice(&reply.as_bytes()[..reply.len().min(max_text)]);
+                temp.extend_from_slice(cli_reply_text(&reply));
+                self.reply_echo.note(&temp);
                 if let Some(msg) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, secret, &temp) {
                     match out {
                         Some((len, path)) => ctx.send_direct(msg, len, &path, CLI_REPLY_DELAY_MILLIS),
@@ -1776,6 +1853,7 @@ impl MeshApp for Repeater {
             self.dirty_contacts_expiry = 0;
             self.effects.save_acl = true;
         }
+        self.telemetry_push_loop(ctx);
         self.room_loop(ctx);
         self.auto_update_loop(ctx);
         self.timesync.poll(ctx);
@@ -2093,7 +2171,11 @@ impl Repeater {
             };
         }
         if let Some(pw) = cmd.strip_prefix("password ") {
-            self.prefs.password = truncate_str(pw, PASSWORD_MAX);
+            let pw = truncate_str(pw, PASSWORD_MAX);
+            if pw == self.prefs.guest_password || (!pw.is_empty() && pw == self.prefs.ro_password) {
+                return "Error, must differ from guest and ro passwords".into();
+            }
+            self.prefs.password = pw;
             self.save_prefs();
             return format!("password now: {}", self.prefs.password);
         }
@@ -2108,6 +2190,12 @@ impl Repeater {
         if cmd.trim() == "send mqtt.status" {
             self.effects.send_mqtt_status = true;
             return "OK".into();
+        }
+        if let Some((reply, changed)) = crate::prefs::advert_loc_command(cmd, &mut self.prefs.advert_loc_policy) {
+            if changed {
+                self.save_prefs();
+            }
+            return reply.into();
         }
         if let Some((reply, changed)) = self.prefs.batt.command(cmd, self.board.batt_cutoff_supported, self.board.batt_mv) {
             if changed {
@@ -2589,6 +2677,8 @@ impl Repeater {
             format!("> {}", p.advert_interval as u32 * 2)
         } else if cfg.starts_with("guest.password") {
             format!("> {}", p.guest_password)
+        } else if cfg.starts_with("ro.password") && self.room.is_none() {
+            format!("> {}", p.ro_password)
         } else if serial && cfg.starts_with("prv.key") {
             format!("> {}", to_hex(ctx.self_id.private_key()))
         } else if cfg.starts_with("name") {
@@ -2905,7 +2995,20 @@ impl Repeater {
             }
         } else if cfg == "guest.password" || cfg.starts_with("guest.password ") {
             let v = cfg.strip_prefix("guest.password ").unwrap_or("");
-            self.prefs.guest_password = truncate_str(v, PASSWORD_MAX);
+            let pw = truncate_str(v, PASSWORD_MAX);
+            if !pw.is_empty() && (pw == self.prefs.password || pw == self.prefs.ro_password) {
+                return "Error, must differ from admin and ro passwords".into();
+            }
+            self.prefs.guest_password = pw;
+            self.save_prefs();
+            "OK".into()
+        } else if self.room.is_none() && (cfg == "ro.password" || cfg.starts_with("ro.password ")) {
+            // no value clears it: no read-only logins
+            let pw = truncate_str(cfg.strip_prefix("ro.password ").unwrap_or(""), PASSWORD_MAX);
+            if !pw.is_empty() && (pw == self.prefs.password || pw == self.prefs.guest_password) {
+                return "Error, must differ from admin and guest passwords".into();
+            }
+            self.prefs.ro_password = pw;
             self.save_prefs();
             "OK".into()
         } else if let Some(v) = cfg.strip_prefix("prv.key ") {

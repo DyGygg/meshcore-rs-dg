@@ -75,6 +75,8 @@ struct TestSpi {
     irq: [u8; 6],
     version: [u8; 2],
     packet_len: [u8; 2],
+    /// First byte of the packet status: bit 4 = the header announced a CRC.
+    crc_and_cr: u8,
     fifo: Vec<u8>,
     writes: Vec<Vec<u8>>,
     sleeping: Rc<Cell<bool>>,
@@ -93,6 +95,7 @@ impl Default for TestSpi {
             irq: [0; 6],
             version: [0x01, 0x02],
             packet_len: [0, 4],
+            crc_and_cr: 0x11,
             fifo: Vec::new(),
             writes: Vec::new(),
             sleeping: Rc::default(),
@@ -159,7 +162,7 @@ impl TestSpi {
                 }
             }
             CMD_GET_LORA_PACKET_STATUS => {
-                let data = [0, 0, 0x08, 0x40, 0, 0];
+                let data = [self.crc_and_cr, 0, 0x08, 0x40, 0, 0];
                 for (i, byte) in words.iter_mut().enumerate() {
                     *byte = data.get(i).copied().unwrap_or(0);
                 }
@@ -580,6 +583,16 @@ fn sleep_returns_without_waiting_for_busy() {
     assert_eq!(radio.sleep(), Ok(()));
     assert!(pins.sleeping.get(), "SET_SLEEP was not sent");
     assert!(radio.spi.sent(&CMD_SET_SLEEP.to_be_bytes(), &[0x02, 0, 0, 0, 0]));
+}
+
+#[test]
+fn packets_whose_header_announces_no_crc_are_dropped() {
+    let pins = TestPins::default();
+    let mut radio = radio(&pins);
+    radio.spi.irq = rx_irq();
+    radio.spi.crc_and_cr = 0x01;
+    assert!(matches!(radio.read_rx(), Ok(RxEvent::CrcError)));
+    assert!(radio.spi.sent(&CMD_SET_RX.to_be_bytes(), &[0xFF; 3]), "back in RX");
 }
 
 #[test]

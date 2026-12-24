@@ -31,6 +31,8 @@ use crate::{
 pub const ERR_EVENT_FULL: u16 = 1 << 0;
 pub const ERR_EVENT_CAD_TIMEOUT: u16 = 1 << 1;
 pub const ERR_EVENT_STARTRX_TIMEOUT: u16 = 1 << 2;
+/// The role's own: a client's text that is no text ([`crate::util::is_text_and_padding`]).
+pub const ERR_EVENT_DIAG1: u16 = 1 << 8;
 
 const MAX_RX_DELAY_MILLIS: i32 = 32_000;
 const MIN_TX_BUDGET_RESERVE_MS: u32 = 100;

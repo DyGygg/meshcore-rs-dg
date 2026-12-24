@@ -51,6 +51,9 @@ const REG_RX_GAIN: u16 = 0x08AC;
 const REG_OCP: u16 = 0x08E7;
 const REG_TX_CLAMP: u16 = 0x08D8;
 const REG_HELTEC_V4_PATCH: u16 = 0x08B5;
+/// Bit 4: the last LoRa header announced a payload CRC (RadioLib `REG_FREQ_ERROR_RX_CRC`).
+const REG_RX_CRC: u16 = 0x076B;
+const RX_HAS_CRC: u8 = 1 << 4;
 
 // IRQ bits
 pub const IRQ_TX_DONE: u16 = 1 << 0;
@@ -490,6 +493,12 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Sx126
             return Ok(RxEvent::Nothing);
         }
         if irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR) != 0 {
+            return Ok(RxEvent::CrcError);
+        }
+        // a header without a CRC: nothing checked the payload, and no mesh node sends such packets
+        let mut crc = [0u8];
+        self.read_register(REG_RX_CRC, &mut crc)?;
+        if crc[0] & RX_HAS_CRC == 0 {
             return Ok(RxEvent::CrcError);
         }
         let mut st = [0u8; 2];

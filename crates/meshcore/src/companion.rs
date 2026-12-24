@@ -1811,6 +1811,11 @@ impl MeshApp for Companion {
             let sender_timestamp = read_u32(data, 0);
             let flags = data[4] >> 2;
             let text = c_str(&data[5..]);
+            // a signed text comes after its author's key prefix; peer data is no text at all
+            let text_at = if flags == TXT_TYPE_SIGNED_PLAIN { 9 } else { 5 };
+            if flags != TXT_TYPE_PEER_DATA && !data.get(text_at..).is_some_and(crate::util::is_text_and_padding) {
+                return;
+            }
             match flags {
                 TXT_TYPE_PLAIN => {
                     self.contacts[idx].lastmod = ctx.current_time();

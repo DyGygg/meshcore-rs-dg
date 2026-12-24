@@ -774,6 +774,278 @@ fn lora_ota_update() {
     assert!(r.app.take_effects().reboot);
 }
 
+/// One peer of a repeater, zero hops away, its clock under the test's control.
+struct Peer {
+    m: Mesh<Client>,
+    repeater: Identity,
+    secret: Secret,
+    /// The repeater's clock (ms), moved on by every exchange.
+    now: u64,
+}
+
+impl Peer {
+    fn new(seed: u8, r: &Mesh<Repeater>, now: u64) -> Self {
+        let mut m = client(seed);
+        let repeater = r.ctx.self_id.id;
+        let secret = m.ctx.self_id.calc_shared_secret(&repeater.pub_key).unwrap();
+        m.app.peer = Some((repeater, secret));
+        Self { m, repeater, secret, now }
+    }
+
+    /// Whether the repeater answered; what it said is in `self.m.app`.
+    fn exchange(&mut self, r: &mut Mesh<Repeater>, mut pkt: Box<Packet>) -> bool {
+        pkt.set_route_type(ROUTE_TYPE_DIRECT);
+        pkt.path_len = 0;
+        self.now += LATER;
+        r.on_rx_frame(self.now, &frame(&pkt), 7.0, -60.0);
+        self.now += LATER;
+        let tx = drain_tx(r, self.now);
+        for f in &tx {
+            self.m.on_rx_frame(self.now, f, 7.0, -60.0);
+        }
+        !tx.is_empty()
+    }
+
+    fn login(&mut self, r: &mut Mesh<Repeater>, ts: u32, password: &[u8]) -> bool {
+        let data = [&ts.to_le_bytes()[..], password].concat();
+        let pkt = self.m.ctx.create_anon_datagram(&self.repeater, &self.secret, &data).unwrap();
+        self.exchange(r, pkt)
+    }
+
+    fn send(&mut self, r: &mut Mesh<Repeater>, kind: u8, ts: u32, body: &[u8]) -> bool {
+        let data = [&ts.to_le_bytes()[..], body].concat();
+        let pkt = self.m.ctx.create_datagram(kind, &self.repeater, &self.secret, &data).unwrap();
+        self.exchange(r, pkt)
+    }
+
+    fn command(&mut self, r: &mut Mesh<Repeater>, ts: u32, text: &[u8]) -> bool {
+        self.send(r, PAYLOAD_TYPE_TXT_MSG, ts, &[&[3 << 2], text].concat())
+    }
+}
+
+const T: u32 = 1_760_000_100;
+
+/// `ro.password`: the read-only role, never saved, and it doesn't take a saved client's role away.
+#[test]
+fn read_only_password() {
+    let mut r = repeater(1);
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert_eq!(cmd("get ro.password"), "> ");
+    assert_eq!(cmd("set ro.password password"), "Error, must differ from admin and guest passwords");
+    assert_eq!(cmd("set ro.password look"), "OK");
+    assert_eq!(cmd("set guest.password look"), "Error, must differ from admin and ro passwords");
+    assert_eq!(cmd("password look"), "Error, must differ from guest and ro passwords");
+    assert_eq!(cmd("password "), "Error, must differ from guest and ro passwords");
+    assert_eq!(NodePrefs::deserialize(&r.app.prefs.serialize()).ro_password, "look");
+    r.app.take_effects();
+
+    let mut reader = Peer::new(2, &r, 0);
+    assert!(reader.login(&mut r, T, b"look"));
+    assert_eq!(r.app.clients()[0].permissions, 1);
+    assert!(!r.app.take_effects().save_acl);
+    assert!(r.app.acl_serialize().is_empty());
+
+    let mut admin = Peer::new(3, &r, reader.now);
+    assert!(admin.login(&mut r, T, b"password"));
+    assert!(admin.login(&mut r, T + 1, b"look"));
+    assert!(r.app.clients()[1].is_admin(), "still");
+
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "set ro.password"), "OK");
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "get ro.password"), "> ");
+    let mut late = Peer::new(4, &r, admin.now);
+    assert!(!late.login(&mut r, T, b"look"));
+}
+
+/// A full ACL: a login with a shared password evicts only such logins, an admin any non-admin, and
+/// nobody an admin.
+#[test]
+fn a_full_acl_keeps_its_admins() {
+    use meshcore::repeater::MAX_CLIENTS;
+    let mut r = repeater(1);
+    r.app.prefs.ro_password = "look".into();
+    let hex = |k: &[u8]| k.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let setperm = |r: &mut Mesh<Repeater>, seed: u8, perms: u8| {
+        let key = LocalIdentity::from_seed(&[seed; 32]);
+        r.app.handle_command(&mut r.ctx, 0, &format!("setperm {} {perms}", hex(key.pub_key())))
+    };
+    for k in 0..MAX_CLIENTS as u8 - 1 {
+        assert_eq!(setperm(&mut r, 100 + k, if k == 0 { 1 } else { 3 }), "OK");
+    }
+    let mut a = Peer::new(2, &r, 0);
+    assert!(a.login(&mut r, T, b"look"), "the last free place");
+    let mut b = Peer::new(3, &r, a.now);
+    assert!(b.login(&mut r, T, b"look"), "in the other one's place");
+    assert_eq!(r.app.clients().len(), MAX_CLIENTS);
+    assert!(r.app.clients().iter().any(|c| c.id == b.m.ctx.self_id.id));
+    assert!(!r.app.clients().iter().any(|c| c.id == a.m.ctx.self_id.id));
+
+    let mut c = Peer::new(4, &r, b.now);
+    assert!(c.login(&mut r, T, b"password"), "an admin in the shared login's place");
+    let mut d = Peer::new(5, &r, c.now);
+    assert!(!d.login(&mut r, T, b"look"), "the saved reader stays");
+    assert!(d.login(&mut r, T + 1, b"password"), "but not for an admin");
+    assert!(r.app.clients().iter().all(|c| c.is_admin()));
+
+    let before: Vec<_> = r.app.clients().iter().map(|c| c.id).collect();
+    let mut e = Peer::new(6, &r, d.now);
+    assert!(!e.login(&mut r, T, b"password"));
+    assert_eq!(setperm(&mut r, 99, 3), "Err - invalid params");
+    assert_eq!(r.app.clients().iter().map(|c| c.id).collect::<Vec<_>>(), before);
+}
+
+/// Requests and texts have their own replay protection: a later request does not block a command.
+#[test]
+fn a_request_does_not_hold_up_a_command() {
+    let mut r = repeater(1);
+    let mut a = Peer::new(2, &r, 0);
+    assert!(a.login(&mut r, T, b"password"));
+    assert!(a.send(&mut r, PAYLOAD_TYPE_REQ, T + 50, &[1, 0, 0, 0, 0]));
+    assert!(!a.send(&mut r, PAYLOAD_TYPE_REQ, T + 50, &[1, 1, 0, 0, 0]), "a replay");
+    assert!(a.command(&mut r, T + 10, b"get name"));
+    assert!(!a.command(&mut r, T + 9, b"get role"), "a replay");
+}
+
+/// Texts that are none (binary, control characters, rubbish after the end) and the repeater's own
+/// replies sent back are no commands.
+#[test]
+fn only_a_clients_own_text_is_a_command() {
+    let mut r = repeater(1);
+    let mut a = Peer::new(2, &r, 0);
+    assert!(a.login(&mut r, T, b"password"));
+    for (k, bad) in [&b"get name\xFF"[..], b"get\x01name", b"get name\0\x01x", b"\xC3"].iter().enumerate() {
+        assert!(!a.command(&mut r, T + 1 + k as u32, bad), "{bad:?}");
+    }
+    assert_eq!(r.ctx.stats.err_flags & 1 << 8, 1 << 8);
+    assert!(a.command(&mut r, T + 10, "get name\0\x05".as_bytes()), "an attempt number is fine");
+
+    // a reply sent back: whatever it says, it is refused
+    assert!(a.command(&mut r, T + 11, b"get name"));
+    let reply = a.m.app.texts.last().unwrap().clone();
+    let end = 5 + reply[5..].iter().position(|&b| b == 0).unwrap_or(reply.len() - 5);
+    let ts = u32::from_le_bytes(reply[..4].try_into().unwrap());
+    r.app.take_effects();
+    let stamp = r.app.clients()[0].last_timestamp;
+    a.send(&mut r, PAYLOAD_TYPE_TXT_MSG, ts, &reply[4..end]);
+    assert_eq!(r.app.clients()[0].last_timestamp, stamp, "not even looked at");
+}
+
+/// The duplicate counters stop at the top of their 16 bits.
+#[test]
+fn duplicate_counters_saturate() {
+    let mut r = repeater(1);
+    let mut a = Peer::new(2, &r, 0);
+    assert!(a.login(&mut r, T, b"password"));
+    (r.ctx.tables.direct_dups, r.ctx.tables.flood_dups) = (65_536, 7);
+    assert!(a.send(&mut r, PAYLOAD_TYPE_REQ, T + 1, &[1, 0, 0, 0, 0]));
+    let st = a.m.app.responses.last().unwrap();
+    assert_eq!(st[4 + 44..4 + 48], [0xFF, 0xFF, 7, 0]);
+}
+
+/// Transport code 0 is no scope: such floods obey the wildcard region and `flood.max.unscoped`.
+#[test]
+fn scope_zero_is_unscoped() {
+    let mut r = repeater(1);
+    let mut a = client(2);
+    let b = LocalIdentity::from_seed(&[3; 32]);
+    let secret = a.ctx.self_id.calc_shared_secret(b.pub_key()).unwrap();
+    let mut t = 0;
+    let mut forwarded = |r: &mut Mesh<Repeater>, hops: usize| {
+        t += 2 * LATER;
+        let mut pkt = a.ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &b.id, &secret, &t.to_le_bytes()).unwrap();
+        pkt.set_route_type(ROUTE_TYPE_TRANSPORT_FLOOD);
+        pkt.transport_codes = [0, 0];
+        pkt.set_path_hash_size_and_count(1, hops);
+        pkt.path[..hops].iter_mut().zip(0x40..).for_each(|(p, k)| *p = k);
+        r.on_rx_frame(t, &frame(&pkt), 5.0, -90.0);
+        !drain_tx(r, t + LATER).is_empty()
+    };
+    assert!(forwarded(&mut r, 3));
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "set flood.max.unscoped 3"), "OK");
+    assert!(!forwarded(&mut r, 3));
+    assert!(forwarded(&mut r, 2));
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "region denyf *"), "OK");
+    assert!(!forwarded(&mut r, 2));
+}
+
+/// Telemetry push: the repeater sends its telemetry to a subscriber when a watched value moved by
+/// more than it asked for, until the subscription ends.
+#[test]
+fn telemetry_is_pushed_to_subscribers() {
+    const MIN: u64 = 60_000;
+    let mut r = repeater(1);
+    r.app.prefs.ro_password = "look".into();
+    r.app.prefs.guest_password = "guest".into();
+    // 0.1 V on the battery (channel 1), for ten minutes, tagged 7777
+    let subscribe = [8, 7, 7, 7, 7, 0x58, 0x02, 0, 4, 1, 116, 0, 10];
+
+    let mut guest = Peer::new(3, &r, 0);
+    assert!(guest.login(&mut r, T, b"guest"));
+    assert!(!guest.send(&mut r, PAYLOAD_TYPE_REQ, T + 1, &subscribe), "not for guests");
+
+    let mut a = Peer::new(2, &r, guest.now);
+    assert!(a.login(&mut r, T, b"look"));
+    assert!(a.send(&mut r, PAYLOAD_TYPE_REQ, T + 1, &subscribe));
+    assert_eq!(a.m.app.responses.last().unwrap()[4..8], [0; 4], "no scope to use: refused");
+
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "region put omsk"), "OK - (flood allowed)");
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "region default omsk"), " default scope is now omsk");
+    // the answer alone: `exchange` waits a minute, in which the first push comes too
+    let pushes = |r: &mut Mesh<Repeater>, a: &mut Peer, ms: u64| {
+        a.now += ms;
+        let tx = drain_tx(r, a.now);
+        for f in &tx {
+            assert_eq!(Packet::parse(f).unwrap().route_type(), ROUTE_TYPE_TRANSPORT_FLOOD, "in the region's scope");
+            a.m.on_rx_frame(a.now, f, 7.0, -60.0);
+        }
+        tx.len()
+    };
+    let data = [&(T + 2).to_le_bytes()[..], &subscribe].concat();
+    let mut pkt = a.m.ctx.create_datagram(PAYLOAD_TYPE_REQ, &a.repeater, &a.secret, &data).unwrap();
+    pkt.set_route_type(ROUTE_TYPE_DIRECT);
+    pkt.path_len = 0;
+    r.on_rx_frame(a.now, &frame(&pkt), 7.0, -60.0);
+    assert_eq!(pushes(&mut r, &mut a, 5_000), 1);
+    let answer = a.m.app.responses.last().unwrap();
+    assert_eq!(answer[4..12], [0x58, 0x02, 0, 0, b'o', b'm', b's', b'k']);
+
+    assert_eq!(pushes(&mut r, &mut a, MIN), 1, "the first values");
+    let push = a.m.app.responses.last().unwrap();
+    assert_eq!(push[..4], [7; 4]);
+    assert_eq!(push[8..12], [1, 116, 0x01, 0x9A], "4.10 V");
+
+    assert_eq!(pushes(&mut r, &mut a, MIN), 0);
+    r.app.board.batt_mv = 4_050;
+    assert_eq!(pushes(&mut r, &mut a, MIN), 0, "too little");
+    r.app.board.batt_mv = 3_900;
+    assert_eq!(pushes(&mut r, &mut a, MIN), 1);
+    assert_eq!(a.m.app.responses.last().unwrap()[8..12], [1, 116, 0x01, 0x86]);
+
+    pushes(&mut r, &mut a, 8 * MIN);
+    r.app.board.batt_mv = 3_500;
+    assert_eq!(pushes(&mut r, &mut a, 2 * MIN), 0, "the ten minutes are over");
+
+    // unsubscribed before the end
+    assert!(a.send(&mut r, PAYLOAD_TYPE_REQ, T + 3, &subscribe));
+    assert!(a.send(&mut r, PAYLOAD_TYPE_REQ, T + 4, &[9]));
+    assert_eq!(a.m.app.responses.last().unwrap()[4..12], [0; 8]);
+    r.app.board.batt_mv = 3_000;
+    assert_eq!(pushes(&mut r, &mut a, 2 * MIN), 0);
+}
+
+/// `advert.loc`, on any board; `gps advert` is the older form of the same setting.
+#[test]
+fn advert_location_policy() {
+    let mut r = repeater(1);
+    let mut cmd = |c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+    assert_eq!(cmd("get advert.loc"), "> prefs");
+    assert_eq!(cmd("set advert.loc none"), "OK");
+    assert_eq!(cmd("get advert.loc"), "> none");
+    assert_eq!(cmd("gps advert"), "> none");
+    assert_eq!(cmd("set advert.loc here"), "Error, invalid policy");
+    assert_eq!(cmd("get advert.loc"), "> none");
+    assert!(r.app.take_effects().save_prefs);
+}
+
 /// Transport-code zoning: only scopes this repeater knows and allows are re-flooded.
 #[test]
 fn regions_filter_scoped_floods() {

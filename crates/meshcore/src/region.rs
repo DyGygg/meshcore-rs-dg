@@ -247,7 +247,7 @@ impl RegionMap {
     /// Region of a received transport-flood packet, among regions not blocked by `mask`.
     pub fn find_match(&self, pkt: &Packet, mask: u8) -> Option<&RegionEntry> {
         if pkt.transport_codes[0] == 0 {
-            return Some(&self.wildcard);
+            return Some(&self.wildcard).filter(|w| w.flags & mask == 0); // scope 0 = no scope
         }
         self.regions.iter().filter(|r| r.flags & mask == 0).find(|r| {
             self.transport_keys(r).iter().any(|k| k.transport_code(pkt) == pkt.transport_codes[0])

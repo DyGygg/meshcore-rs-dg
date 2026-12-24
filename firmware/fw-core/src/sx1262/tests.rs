@@ -11,6 +11,10 @@ use super::*;
 struct TestSpi {
     command: u8,
     bad_sync_reads: usize,
+    /// What GET_IRQ_STATUS answers.
+    irq: u16,
+    /// What one-byte register reads answer.
+    register: u8,
     writes: Vec<Vec<u8>>,
     /// One-shot SPI call that returns an error.
     fail_at: Option<usize>,
@@ -85,6 +89,10 @@ impl SpiBus for TestSpi {
             } else {
                 self.bad_sync_reads -= 1;
             }
+        } else if self.command == CMD_READ_REGISTER && words.len() == 1 {
+            words[0] = self.register;
+        } else if self.command == CMD_GET_IRQ_STATUS && words.len() == 2 {
+            words.copy_from_slice(&self.irq.to_be_bytes());
         }
         Ok(())
     }
@@ -357,6 +365,17 @@ fn start_rx_propagates_failure_at_every_spi_step() {
         assert_eq!(radio.start_rx(), Err(Error::Spi), "start_rx step {fail_at}");
         pins.assert_nss_released();
     }
+}
+
+#[test]
+fn packets_whose_header_announces_no_crc_are_dropped() {
+    let pins = ModemPins::default();
+    let mut radio = radio(&pins);
+    radio.spi.irq = IRQ_RX_DONE | IRQ_HEADER_VALID;
+    radio.spi.register = RX_HAS_CRC;
+    assert!(matches!(radio.read_rx(), Ok(RxEvent::Frame(_))));
+    radio.spi.register = !RX_HAS_CRC;
+    assert!(matches!(radio.read_rx(), Ok(RxEvent::CrcError)));
 }
 
 #[test]

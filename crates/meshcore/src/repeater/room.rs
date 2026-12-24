@@ -255,28 +255,29 @@ impl Repeater {
         let mut client = if password.is_empty() { self.get_client(&sender.pub_key) } else { None };
         if client.is_none() {
             let perm = match self.check_password(ctx, password) {
-                Some(true) => PERM_ACL_ADMIN,
-                Some(false) => PERM_ACL_READ_WRITE, // the room password
+                Some(PERM_ACL_ADMIN) => PERM_ACL_ADMIN,
+                Some(_) => PERM_ACL_READ_WRITE, // the room password
                 None if self.prefs.allow_read_only => PERM_ACL_GUEST,
                 None => return, // wrong room password: no response, the client times out
             };
-            let i = self.put_client(*sender, 0);
+            let Some(i) = self.put_client(*sender, 0, false) else {
+                return; // full of admins
+            };
             if sender_timestamp <= self.acl[i].last_timestamp {
                 return; // possible replay attack
             }
-            let now = ctx.current_time();
             let c = &mut self.acl[i];
             c.last_timestamp = sender_timestamp;
             c.room.sync_since = sender_sync_since;
             c.room.pending_ack = 0;
             c.room.push_failures = 0;
-            c.last_activity = now;
             c.permissions = (c.permissions & !PERM_ACL_ROLE_MASK) | perm;
             c.shared_secret = *secret;
             self.dirty_contacts_expiry = ctx.now + LAZY_CONTACTS_WRITE_DELAY;
             client = Some(i);
         }
         let i = client.unwrap();
+        self.acl[i].last_activity = ctx.current_time();
         if pkt.is_route_flood() {
             self.acl[i].out_path_len = OUT_PATH_UNKNOWN; // rediscover out_path
         }
@@ -323,6 +324,9 @@ impl Repeater {
         if payload_type == PAYLOAD_TYPE_TXT_MSG && data.len() > 5 {
             let flags = data[4] >> 2;
             if !matches!(flags, TXT_TYPE_PLAIN | TXT_TYPE_CLI_DATA | TXT_TYPE_CLI_COMMAND) {
+                return;
+            }
+            if !self.is_client_text(ctx, data) {
                 return;
             }
             if timestamp < self.acl[i].last_timestamp {
@@ -389,8 +393,8 @@ impl Repeater {
                 let mut temp = Vec::with_capacity(5 + reply.len());
                 temp.extend_from_slice(&ts.to_le_bytes());
                 temp.push(TXT_TYPE_CLI_DATA << 2);
-                let max_text = MAX_PACKET_PAYLOAD - 2 - 2 - 16 - 5;
-                temp.extend_from_slice(&reply.as_bytes()[..reply.len().min(max_text)]);
+                temp.extend_from_slice(cli_reply_text(&reply));
+                self.reply_echo.note(&temp);
                 if let Some(msg) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, secret, &temp) {
                     match out {
                         Some((len, path)) => ctx.send_direct(msg, len, &path, delay + SERVER_RESPONSE_DELAY),
@@ -399,13 +403,13 @@ impl Repeater {
                 }
             }
         } else if payload_type == PAYLOAD_TYPE_REQ && data.len() >= 5 {
-            if timestamp < self.acl[i].last_timestamp {
+            if timestamp < self.acl[i].last_req_timestamp {
                 return; // replay
             }
             self.note_admin_timestamp(ctx, i, false);
             let now = ctx.current_time();
             let c = &mut self.acl[i];
-            c.last_timestamp = timestamp;
+            c.last_req_timestamp = timestamp;
             c.last_activity = now; // keeps the client's session alive
             c.room.push_failures = 0;
 

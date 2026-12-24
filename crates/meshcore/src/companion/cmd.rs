@@ -1605,6 +1605,10 @@ impl Companion {
         if let Some(v) = cmd.strip_prefix("set adc.multiplier ") {
             return Some(self.set_adc_multiplier(v).unwrap_or_else(|| "Error: unsupported".into()));
         }
+        if let Some((reply, changed)) = crate::prefs::advert_loc_command(cmd, &mut self.prefs.advert_loc_policy) {
+            self.effects.save_prefs |= changed;
+            return Some(reply.into());
+        }
         if let Some((reply, changed)) = self.prefs.batt.command(cmd, self.board.batt_cutoff_supported, self.board.batt_mv) {
             self.effects.save_prefs |= changed;
             return Some(reply);

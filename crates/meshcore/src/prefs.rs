@@ -72,6 +72,26 @@ pub const OWNER_INFO_MAX: usize = 120;
 /// Upstream keeps the bridge secret in 16 bytes with the terminating zero.
 pub const BRIDGE_SECRET_MAX: usize = 15;
 
+/// `get advert.loc` and `set advert.loc none|share|prefs`, on any board (`gps advert` is the older
+/// form): the reply, and whether `policy` changed. `None` when `cmd` is neither.
+pub(crate) fn advert_loc_command(cmd: &str, policy: &mut u8) -> Option<(&'static str, bool)> {
+    if cmd.trim_end() == "get advert.loc" {
+        let shown = match *policy {
+            ADVERT_LOC_NONE => "> none",
+            ADVERT_LOC_SHARE => "> share",
+            _ => "> prefs",
+        };
+        return Some((shown, false));
+    }
+    *policy = match cmd.strip_prefix("set advert.loc ")?.trim() {
+        "none" => ADVERT_LOC_NONE,
+        "share" => ADVERT_LOC_SHARE,
+        "prefs" => ADVERT_LOC_PREFS,
+        _ => return Some(("Error, invalid policy", false)),
+    };
+    Some(("OK", true))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodePrefs {
     pub airtime_factor: f32,
@@ -80,6 +100,8 @@ pub struct NodePrefs {
     pub node_lon: f64,
     pub password: String,
     pub guest_password: String,
+    /// The read-only role's password (`set ro.password`, a repeater's only); empty = no such logins.
+    pub ro_password: String,
     pub radio: RadioParams,
     pub tx_power_dbm: i8,
     pub disable_fwd: bool,
@@ -230,6 +252,7 @@ impl Default for NodePrefs {
             node_lon: 0.0,
             password: "password".into(),
             guest_password: String::new(),
+            ro_password: String::new(),
             radio: RadioParams::default(),
             tx_power_dbm: 10, // Heltec V4: SX1262 at 10 dBm -> ~22 dBm after the FEM PA
             disable_fwd: false,
@@ -400,6 +423,7 @@ impl NodePrefs {
         self.node_name = truncate_str(&self.node_name, NAME_MAX);
         self.password = truncate_str(&self.password, PASSWORD_MAX);
         self.guest_password = truncate_str(&self.guest_password, PASSWORD_MAX);
+        self.ro_password = truncate_str(&self.ro_password, PASSWORD_MAX);
         self.owner_info = truncate_str(&self.owner_info, OWNER_INFO_MAX);
         #[cfg(feature = "net")]
         {
@@ -418,6 +442,7 @@ impl NodePrefs {
         let _ = writeln!(s, "lon={}", Shortest(self.node_lon));
         let _ = writeln!(s, "password={}", escape(&self.password));
         let _ = writeln!(s, "guest_password={}", escape(&self.guest_password));
+        let _ = writeln!(s, "ro_password={}", escape(&self.ro_password));
         let _ = writeln!(s, "freq={}", Shortest(self.radio.freq_mhz));
         let _ = writeln!(s, "bw={}", Shortest(self.radio.bw_khz));
         let _ = writeln!(s, "sf={}", self.radio.sf);
@@ -506,6 +531,7 @@ impl NodePrefs {
                 "lon" => p.node_lon = atof(v),
                 "password" => p.password = unescape(v),
                 "guest_password" => p.guest_password = unescape(v),
+                "ro_password" => p.ro_password = unescape(v),
                 "freq" => p.radio.freq_mhz = atof(v) as f32,
                 "bw" => p.radio.bw_khz = atof(v) as f32,
                 "sf" => p.radio.sf = u8v(),

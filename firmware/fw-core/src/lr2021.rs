@@ -423,7 +423,8 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Lr202
             self.read(CMD_GET_LORA_PACKET_STATUS, &[], &mut st)?;
             frame.snr = (st[2] as i8) as f32 / 4.0;
             frame.rssi = -((((st[3] as u16) << 1) | ((st[5] as u16 & 0x02) >> 1)) as f32) / 2.0;
-            RxEvent::Frame(frame)
+            // a header without a CRC (bit 4 clear): nothing checked the payload
+            if st[0] & 0x10 == 0 { RxEvent::CrcError } else { RxEvent::Frame(frame) }
         };
         self.write(CMD_CLEAR_RX_FIFO, &[])?;
         self.start_rx()?;

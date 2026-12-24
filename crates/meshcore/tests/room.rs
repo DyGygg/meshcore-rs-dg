@@ -419,8 +419,14 @@ fn room_password_admin_cli_and_status() {
     let self_id = again.ctx.self_id.clone();
     again.app.acl_load(&acl, &self_id);
     assert!(again.app.clients()[0].is_admin());
-    let stamp = |m: &Mesh<Repeater>| m.app.clients().iter().find(|c| c.is_admin()).unwrap().last_timestamp;
-    assert_eq!(stamp(&again), stamp(&r));
+    // the later of its texts' and requests' timestamps, for both
+    let stamps = |m: &Mesh<Repeater>| {
+        let c = m.app.clients().iter().find(|c| c.is_admin()).unwrap();
+        (c.last_timestamp, c.last_req_timestamp)
+    };
+    let (texts, requests) = stamps(&r);
+    assert!(texts < requests);
+    assert_eq!(stamps(&again), (requests, requests));
 }
 
 /// The firmware's hosted room (`set room on`): repeater and room share one radio, so every

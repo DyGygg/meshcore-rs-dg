@@ -25,15 +25,8 @@ pub const CHANNEL_SELF: u8 = 1;
 /// CayenneLPP library: big-endian, scaled and cut toward zero, an unsigned type keeping the
 /// magnitude of a negative value and a signed one storing it two's-complement over its width.
 pub fn push(out: &mut Vec<u8>, channel: u8, kind: u8, value: f32) {
-    let (size, mult, signed): (u8, f32, bool) = match kind {
-        TEMPERATURE => (2, 10.0, true),
-        RELATIVE_HUMIDITY => (1, 2.0, false),
-        BAROMETRIC_PRESSURE => (2, 10.0, false),
-        VOLTAGE => (2, 100.0, true),
-        CURRENT => (2, 1000.0, true),
-        ALTITUDE => (2, 1.0, true),
-        POWER => (2, 1.0, false),
-        _ => return,
+    let Some((size, mult, signed)) = layout(kind) else {
+        return;
     };
     let mask: u32 = (1u32 << (8 * size)) - 1;
     let magnitude = ((if value < 0.0 { -value } else { value }) * mult) as u32 & mask;
@@ -44,9 +37,54 @@ pub fn push(out: &mut Vec<u8>, channel: u8, kind: u8, value: f32) {
     }
 }
 
+/// Bytes, scale and sign of a type's value; `None` for the types this firmware does not write.
+fn layout(kind: u8) -> Option<(u8, f32, bool)> {
+    Some(match kind {
+        TEMPERATURE => (2, 10.0, true),
+        RELATIVE_HUMIDITY => (1, 2.0, false),
+        BAROMETRIC_PRESSURE => (2, 10.0, false),
+        VOLTAGE => (2, 100.0, true),
+        CURRENT => (2, 1000.0, true),
+        ALTITUDE => (2, 1.0, true),
+        POWER => (2, 1.0, false),
+        _ => return None,
+    })
+}
+
+/// The value of the first record of `kind` on `channel` among those [`push`] wrote.
+pub fn find(mut records: &[u8], channel: u8, kind: u8) -> Option<f32> {
+    while let [ch, k, rest @ ..] = records {
+        let (size, mult, signed) = layout(*k)?;
+        let (value, next) = rest.split_at_checked(size as usize)?;
+        if (*ch, *k) == (channel, kind) {
+            let raw = value.iter().fold(0i32, |v, &b| v << 8 | b as i32);
+            let sign_bit = 1i32 << (8 * size - 1);
+            let raw = if signed && raw & sign_bit != 0 { raw - 2 * sign_bit } else { raw };
+            return Some(raw as f32 / mult);
+        }
+        records = next;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_read_back() {
+        let mut out = Vec::new();
+        push(&mut out, 1, VOLTAGE, 4.1);
+        push(&mut out, 2, RELATIVE_HUMIDITY, 46.5);
+        push(&mut out, 2, CURRENT, -0.25);
+        push(&mut out, 1, TEMPERATURE, -2.5);
+        assert_eq!(find(&out, 1, VOLTAGE), Some(4.1));
+        assert_eq!(find(&out, 2, RELATIVE_HUMIDITY), Some(46.5));
+        assert_eq!(find(&out, 2, CURRENT), Some(-0.25));
+        assert_eq!(find(&out, 1, TEMPERATURE), Some(-2.5));
+        assert_eq!(find(&out, 2, TEMPERATURE), None);
+        assert_eq!(find(&out[..3], 1, VOLTAGE), None, "cut short");
+    }
 
     #[test]
     fn records_as_upstream_writes_them() {
